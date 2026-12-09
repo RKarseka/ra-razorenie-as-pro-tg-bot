@@ -1,7 +1,16 @@
 """Bot configuration — all values come from environment variables."""
 
 import os
+import re
 from dataclasses import dataclass, field
+from datetime import time
+
+
+def _visit_deadline() -> time:
+    value = os.environ.get("VISIT_DEADLINE", "22:30")
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise ValueError("VISIT_DEADLINE must be in HH:MM format (UTC+3)")
+    return time.fromisoformat(value)
 
 
 @dataclass
@@ -36,6 +45,7 @@ class Config:
     allsports_pkg: str = "by.allsports.holder"
     fakegps_pkg: str = "com.lexa.fakegps"
 
+    visit_deadline: time = field(default_factory=_visit_deadline)
     db_path: str = os.environ.get("DB_PATH", "places.db")
 
 

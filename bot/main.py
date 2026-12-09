@@ -10,7 +10,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from .config import config
 from .handlers import (
     router, main_menu, _track, _untrack_all, start_deleter,
-    store, wrap_sends,
+    store, wrap_sends, restore_admin_request,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -35,9 +35,7 @@ async def on_startup(bot: Bot):
 async def greet_users(bot: Bot):
     """Restore the reply keyboard after every (re)start and clean up
     the previous boot's transient messages."""
-    # In-memory pending state is lost on restart — close requests that
-    # were still 'waiting' so they can't be restarted by stale buttons.
-    store.close_open_requests()
+    restore_admin_request(bot)
     for aid in store.all_admin_ids():
         try:
             # Sweep all transient kinds except the keyboard anchor.

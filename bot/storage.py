@@ -71,6 +71,8 @@ class PlaceStore:
             "  at REAL NOT NULL,"
             "  PRIMARY KEY(chat_id, msg_id))"
         )
+        if "deadline" not in {row[1] for row in self.db.execute("PRAGMA table_info(requests)")}:
+            self.db.execute("ALTER TABLE requests ADD COLUMN deadline REAL")
         for col in ("address TEXT NOT NULL DEFAULT ''",
                     "services TEXT NOT NULL DEFAULT '[]'",
                     "balance_min INTEGER NOT NULL DEFAULT 0",
@@ -261,20 +263,20 @@ class PlaceStore:
     # ---------- visit requests ----------
 
     def put_request(self, req_id: str, venue: str, service: str,
-                    owner: int, state: str) -> None:
+                    owner: int, state: str, deadline: float | None = None) -> None:
         import time
         self.db.execute(
             "INSERT OR REPLACE INTO requests(id, venue, service, owner, "
-            "state, updated) VALUES(?,?,?,?,?,?)",
-            (req_id, venue, service, owner, state, time.time()))
+            "state, updated, deadline) VALUES(?,?,?,?,?,?,?)",
+            (req_id, venue, service, owner, state, time.time(), deadline))
         self.db.commit()
 
     def get_request(self, req_id: str):
         r = self.db.execute(
-            "SELECT id, venue, service, owner, state FROM requests "
+            "SELECT id, venue, service, owner, state, deadline FROM requests "
             "WHERE id=?", (req_id,)).fetchone()
         return ({"id": r[0], "venue": r[1], "service": r[2],
-                 "owner": r[3], "state": r[4]} if r else None)
+                 "owner": r[3], "state": r[4], "deadline": r[5]} if r else None)
 
     def set_request_state(self, req_id: str, state: str) -> None:
         import time
@@ -301,11 +303,11 @@ class PlaceStore:
     def current_request(self):
         """The single globally-active request, if any."""
         r = self.db.execute(
-            "SELECT id, venue, service, owner, state FROM requests "
+            "SELECT id, venue, service, owner, state, deadline FROM requests "
             "WHERE state IN ('waiting','ready','sent','expired','failed') "
             "ORDER BY updated DESC LIMIT 1").fetchone()
         return ({"id": r[0], "venue": r[1], "service": r[2],
-                 "owner": r[3], "state": r[4]} if r else None)
+                 "owner": r[3], "state": r[4], "deadline": r[5]} if r else None)
 
     def open_requests_for_admin(self, tg_id: int):
         rows = self.db.execute(

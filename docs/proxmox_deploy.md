@@ -29,7 +29,13 @@ ALLOWED_USER_IDS=360053442
 DEVICE_SERIAL=192.168.1.50:5555   # duty phone LAN ip
 DB_PATH=/var/lib/asbot/places.db
 MODE=polling
+VISIT_DEADLINE=22:30
 ```
+
+`VISIT_DEADLINE` sets the daily deadline for visit invitations in Minsk time
+(UTC+3) using `HH:MM`. It defaults to `22:30`. After changing the value in
+`.env`, run `systemctl restart asbot`. The new value applies to new requests.
+Open requests retain the deadline they were created with.
 
 ## 3. systemd unit `/etc/systemd/system/asbot.service`
 

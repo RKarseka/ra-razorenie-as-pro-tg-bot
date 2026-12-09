@@ -128,11 +128,8 @@ def admin_menu() -> ReplyKeyboardRemove:
 _TZ3 = timezone(timedelta(hours=3))
 
 
-def _secs_until_close() -> float:
-    """Seconds until 22:30 today (UTC+3). 0 when already past."""
-    now = datetime.now(_TZ3)
-    deadline = now.replace(hour=22, minute=30, second=0, microsecond=0)
-    return max(0.0, (deadline - now).total_seconds())
+def _visit_deadline_today() -> datetime:
+    return datetime.combine(datetime.now(_TZ3).date(), config.visit_deadline, _TZ3)
 
 
 async def _display_name(bot, tg_id: int) -> str:
@@ -342,7 +339,8 @@ async def _untrack_all(bot, uid: int, skip: frozenset = frozenset()) -> None:
     kinds are just labels, sweeps no longer enumerate them by hand."""
     for key in store.settings_keys(f"trk:{uid}:"):
         kind = key.rsplit(":", 1)[-1]
-        if kind in skip:
+        if kind in skip or (kind.startswith("admreq-")
+                            and kind.removeprefix("admreq-") in _pending_req):
             continue
         await _untrack(bot, uid, kind)
 
@@ -1170,15 +1168,27 @@ def _req_kb(req_id: str) -> InlineKeyboardMarkup:
 
 
 async def _request_admin_ready(m, place, service, admins) -> None:
-    """Ping every venue admin; run the check-in once one confirms
-    or the owner force-starts. Wait until 22:30 (UTC+3)."""
+    """Ask the venue admins to confirm readiness before today's deadline."""
     uid = m.chat.id
+    deadline = _visit_deadline_today()
+    deadline_label = deadline.strftime("%H:%M")
+    if datetime.now(_TZ3) >= deadline:
+        await m.answer(f"⏱ Приём запросов на сегодня закрыт в {deadline_label}.")
+        return
+
     req_id = secrets.token_hex(4)
     svc = f" · {service}" if service else ""
+    for pending in _pending_req.values():
+        if pending["result"] is None:
+            pending["result"] = "superseded"
+            pending["event"].set()
     store.close_open_requests()
-    store.put_request(req_id, place.name, service or "", uid, "waiting")
-    _pending_req[req_id] = {"event": asyncio.Event(), "result": None,
-                            "declined": set(), "owner": uid}
+    store.put_request(req_id, place.name, service or "", uid, "waiting",
+                      deadline.timestamp())
+    kind = f"admreq-{req_id}"
+    pending = {"event": asyncio.Event(), "result": None, "owner": uid,
+               "admins": set(admins), "deadline": deadline.timestamp()}
+    _pending_req[req_id] = pending
 
     kb = _req_kb(req_id)
     # m.from_user can be the bot itself when the flow started from a
@@ -1187,40 +1197,73 @@ async def _request_admin_ready(m, place, service, admins) -> None:
     what = service or place.name
     text = (f"Привет. Давай отметим «{what}» от {owner_name}.\n"
             f"Заведение: «{place.name}» — готов подтвердить?")
-    for aid in admins:
-        try:
-            await _untrack(m.bot, aid, "admreq")
-            r = await m.bot.send_message(aid, text, reply_markup=kb)
-            _track(aid, "admreq", r.message_id)
-            _autodelete(r, 1200)
-        except Exception:
-            pass
-    # Admins already have the detailed ping above — no extra 📨 copy.
-    # One message carries the keyboard; the force-launch action sits
-    # in the keyboard itself while the request is waiting.
-    await _untrack(m.bot, uid, "req")
-    r = await m.answer(
-        f"📨 Запрос отправлен администраторам «{_pname(place)}»{svc}.\n"
-        "⏳ Жду готовности до 22:30.",
-        reply_markup=main_menu())
-    _track_more(uid, "req", r.message_id)
-
-    wait_s = _secs_until_close()
+    waiting_message = None
     try:
-        try:
-            await asyncio.wait_for(
-                _pending_req[req_id]["event"].wait(), timeout=wait_s or 1)
-            result = _pending_req[req_id]["result"]
-        except asyncio.TimeoutError:
-            result = "timeout"
+        for aid in admins:
+            if pending["result"] is not None or datetime.now(_TZ3) >= deadline:
+                break
+            try:
+                message = await m.bot.send_message(aid, text, reply_markup=kb)
+                _track(aid, kind, message.message_id)
+            except Exception:
+                log.exception("Visit invitation delivery to %s failed", aid)
+        if pending["result"] is None:
+            await _untrack(m.bot, uid, "req")
+            waiting_message = await m.answer(
+                f"📨 Запрос отправлен администраторам «{_pname(place)}»{svc}.\n"
+                f"⏳ Жду готовности до {deadline_label}.",
+                reply_markup=main_menu())
+            _track_more(uid, "req", waiting_message.message_id)
+    except Exception:
+        log.exception("Visit request notification failed")
+    await _wait_for_admin(m, place, service, req_id, waiting_message)
+
+
+def restore_admin_request(bot) -> None:
+    req = store.current_request()
+    if not req or req["state"] != "waiting" or req["deadline"] is None:
+        store.close_open_requests()
+        return
+    place = store.get(req["venue"])
+    if place is None:
+        store.close_open_requests()
+        return
+    suffix = f":admreq-{req['id']}"
+    admins = {int(key.split(":")[1]) for key in store.settings_keys("trk:")
+              if key.endswith(suffix) and store.get_setting(key)}
+    _pending_req[req["id"]] = {
+        "event": asyncio.Event(), "result": None, "owner": req["owner"],
+        "admins": admins, "deadline": req["deadline"],
+    }
+    asyncio.create_task(_wait_for_admin(
+        _OwnerChan(bot, req["owner"]), place, req["service"] or None, req["id"]))
+
+
+async def _wait_for_admin(m, place, service, req_id, waiting_message=None):
+    uid = m.chat.id
+    svc = f" · {service}" if service else ""
+    pending = _pending_req[req_id]
+    deadline = datetime.fromtimestamp(pending["deadline"], _TZ3)
+    deadline_label = deadline.strftime("%H:%M")
+    wait_s = (deadline - datetime.now(_TZ3)).total_seconds()
+    try:
+        if not pending["event"].is_set() and wait_s > 0:
+            try:
+                await asyncio.wait_for(pending["event"].wait(), timeout=wait_s)
+            except asyncio.TimeoutError:
+                pass
+        result = pending["result"] or "timeout"
     finally:
         _pending_req.pop(req_id, None)
-    for aid in admins:
-        try:
-            await _untrack(m.bot, aid, "admreq")
-        except Exception:
-            pass
-    await _drop(r)  # the waiting message is stale in every outcome
+
+    store.set_request_state(req_id, "ready" if result in ("ready", "force") else "closed")
+    for aid in pending["admins"]:
+        await _untrack(m.bot, aid, f"admreq-{req_id}")
+    if waiting_message is not None:
+        await _drop(waiting_message)
+
+    if result == "superseded":
+        return
 
     if result in ("ready", "force"):
         if result == "ready":
@@ -1239,10 +1282,6 @@ async def _request_admin_ready(m, place, service, admins) -> None:
         await _run_checkin(m, place, service, req_id)
         return
 
-    try:
-        store.set_request_state(req_id, "closed")
-    except Exception:
-        log.exception("set_request_state failed")
     if result == "cancelled":
         sent = await _broadcast(m.bot, place.name, uid,
                                 f"⛔ Запрос в «{place.name}»{svc} отменён.",
@@ -1255,7 +1294,7 @@ async def _request_admin_ready(m, place, service, admins) -> None:
         _track_more(uid, "req", rr.message_id)
     else:
         rr = await m.answer(f"⏱ Не дождался готовности администратора "
-                            f"«{_pname(place)}» до 22:30 — запрос закрыт.",
+                            f"«{_pname(place)}» до {deadline_label} — запрос закрыт.",
                             reply_markup=main_menu())
         _track_more(uid, "req", rr.message_id)
         await _broadcast(m.bot, place.name, uid,
@@ -1264,38 +1303,43 @@ async def _request_admin_ready(m, place, service, admins) -> None:
                          notify_admins=False)
 
 
+def _can_answer_request(req, pending, admin_id) -> bool:
+    return bool(req and pending and pending["result"] is None
+                and datetime.now(_TZ3).timestamp() < pending["deadline"]
+                and admin_id in pending["admins"]
+                and admin_id in store.admins_for(req["venue"]))
+
+
 @router.callback_query(F.data.startswith("reqok:"))
 async def callback_req_ready(c: types.CallbackQuery):
     req_id = c.data.removeprefix("reqok:")
     req = store.get_request(req_id)
-    pend = _pending_req.get(req_id)
-    if not req or not pend or c.from_user.id not in store.admins_for(
-            req["venue"]):
+    pending = _pending_req.get(req_id)
+    if not _can_answer_request(req, pending, c.from_user.id):
         return await c.answer("Запрос устарел.", show_alert=True)
-    pend["result"] = "ready"
-    pend["event"].set()
-    store.set_request_state(req_id, "ready")
+    pending["result"] = "ready"
+    pending["event"].set()
     await c.answer("Принято — запускаю запрос.")
-    await c.message.edit_text(c.message.text + "\n\n✅ Ты подтвердил готовность.")
 
 
 @router.callback_query(F.data.startswith("reqno:"))
 async def callback_req_decline(c: types.CallbackQuery):
     req_id = c.data.removeprefix("reqno:")
     req = store.get_request(req_id)
-    pend = _pending_req.get(req_id)
-    if not req or not pend or c.from_user.id not in store.admins_for(req["venue"]):
+    pending = _pending_req.get(req_id)
+    admin_id = c.from_user.id
+    if not _can_answer_request(req, pending, admin_id):
         return await c.answer("Запрос устарел.", show_alert=True)
-    pend["declined"].add(c.from_user.id)
+    pending["admins"].remove(admin_id)
+    if not pending["admins"].intersection(store.admins_for(req["venue"])):
+        pending["result"] = "declined"
+        pending["event"].set()
+    await _untrack(c.bot, admin_id, f"admreq-{req_id}")
     await c.answer("Отклонено.")
-    await c.message.edit_text(c.message.text + "\n\n✋ Ты отклонил.")
     await _broadcast(c.bot, req["venue"], req["owner"],
-                     f"✋ Администратор {await _display_name(c.bot, c.from_user.id)} "
+                     f"✋ Администратор {await _display_name(c.bot, admin_id)} "
                      f"не может принять «{req['venue']}».",
                      notify_admins=False)
-    if pend["declined"] >= set(store.admins_for(req["venue"])):
-        pend["result"] = "declined"
-        pend["event"].set()
 
 
 @router.message(F.text == BTN_FORCE)
@@ -1303,7 +1347,8 @@ async def callback_req_decline(c: types.CallbackQuery):
 async def menu_force(m: types.Message):
     await _drop(m)
     for pend in _pending_req.values():
-        if pend["owner"] == m.from_user.id and pend["result"] is None:
+        if (pend["owner"] == m.from_user.id and pend["result"] is None
+                and datetime.now(_TZ3).timestamp() < pend["deadline"]):
             pend["result"] = "force"
             pend["event"].set()
             return
@@ -1315,7 +1360,8 @@ async def callback_req_force(c: types.CallbackQuery):
         return await c.answer()
     req_id = c.data.removeprefix("reqgo:")
     pend = _pending_req.get(req_id)
-    if not pend or pend["owner"] != c.from_user.id:
+    if (not pend or pend["owner"] != c.from_user.id or pend["result"] is not None
+            or datetime.now(_TZ3).timestamp() >= pend["deadline"]):
         return await c.answer("Запрос устарел.", show_alert=True)
     pend["result"] = "force"
     pend["event"].set()
