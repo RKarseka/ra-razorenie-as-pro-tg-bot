@@ -17,6 +17,7 @@ class Place:
     balance_min: int = 0
     balance_track: bool = False
     alias: str = ""
+    service_types: dict[str, str] = field(default_factory=dict)
 
 
 class PlaceStore:
@@ -58,6 +59,15 @@ class PlaceStore:
             "  updated REAL NOT NULL)"
         )
         self.db.execute(
+            "CREATE TABLE IF NOT EXISTS visit_schedule("
+            "  id TEXT PRIMARY KEY, owner INTEGER NOT NULL,"
+            "  venue TEXT NOT NULL, service TEXT,"
+            "  due REAL NOT NULL, state TEXT NOT NULL DEFAULT 'pending')"
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS visit_schedule_due ON visit_schedule(state, due)"
+        )
+        self.db.execute(
             "CREATE TABLE IF NOT EXISTS balance_log("
             "  venue TEXT NOT NULL COLLATE NOCASE,"
             "  delta INTEGER NOT NULL,"
@@ -75,7 +85,8 @@ class PlaceStore:
                     "services TEXT NOT NULL DEFAULT '[]'",
                     "balance_min INTEGER NOT NULL DEFAULT 0",
                     "balance_track INTEGER NOT NULL DEFAULT 0",
-                    "alias TEXT NOT NULL DEFAULT ''"):
+                    "alias TEXT NOT NULL DEFAULT ''",
+                    "service_types TEXT NOT NULL DEFAULT '{}'"):
             try:
                 self.db.execute(f"ALTER TABLE places ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -83,19 +94,33 @@ class PlaceStore:
         self.db.commit()
 
     def add(self, name: str, lat: float, lon: float, address: str = "",
-            services: list[str] | None = None) -> None:
+            services: list[str] | None = None,
+            service_types: dict[str, str] | None = None) -> None:
         prev = self.get(name)
         svc = services if services is not None else (prev.services if prev else [])
+        kinds = service_types if service_types is not None else (prev.service_types if prev else {})
+        kinds = {name: kinds[name] for name in svc if name in kinds}
         bal_min = prev.balance_min if prev else 0
         bal_trk = prev.balance_track if prev else False
         alias = prev.alias if prev else ""
         self.db.execute(
             "INSERT OR REPLACE INTO places(name, lat, lon, address, services, "
-            "balance_min, balance_track, alias) VALUES(?,?,?,?,?,?,?,?)",
+            "balance_min, balance_track, alias, service_types) VALUES(?,?,?,?,?,?,?,?,?)",
             (name, lat, lon, address, json.dumps(svc, ensure_ascii=False),
-             bal_min, 1 if bal_trk else 0, alias),
+             bal_min, 1 if bal_trk else 0, alias, json.dumps(kinds, ensure_ascii=False)),
         )
         self.db.commit()
+
+    def refresh_service_types(self, name: str, observed: dict[str, str]) -> int:
+        place = self.get(name)
+        if place is None:
+            return 0
+        matched = {service: observed[service] for service in place.services if service in observed}
+        merged = {**place.service_types, **matched}
+        self.db.execute("UPDATE places SET service_types=? WHERE name=?",
+                        (json.dumps(merged, ensure_ascii=False), name))
+        self.db.commit()
+        return len(matched)
 
     def remove(self, name: str) -> bool:
         cur = self.db.execute("DELETE FROM places WHERE name=?", (name,))
@@ -105,12 +130,12 @@ class PlaceStore:
     @staticmethod
     def _row(r) -> Place:
         return Place(r[0], r[1], r[2], r[3], json.loads(r[4] or "[]"),
-                     r[5], bool(r[6]), r[7])
+                     r[5], bool(r[6]), r[7], json.loads(r[8] or '{}'))
 
     def get(self, name: str) -> Place | None:
         row = self.db.execute(
             "SELECT name, lat, lon, address, services, balance_min, "
-            "balance_track, alias FROM places WHERE name=?",
+            "balance_track, alias, service_types FROM places WHERE name=?",
             (name,),
         ).fetchone()
         return self._row(row) if row else None
@@ -120,7 +145,7 @@ class PlaceStore:
             self._row(r)
             for r in self.db.execute(
                 "SELECT name, lat, lon, address, services, balance_min, "
-                "balance_track, alias FROM places ORDER BY name"
+                "balance_track, alias, service_types FROM places ORDER BY name"
             )
         ]
 
@@ -257,6 +282,44 @@ class PlaceStore:
             self.db.execute("DELETE FROM invites WHERE token=?", (token,))
             self.db.commit()
         return row  # (venue, created_by) or None
+
+    # ---------- scheduled visits ----------
+
+    def add_scheduled_visit(self, job_id, owner, venue, service, due):
+        self.db.execute(
+            "INSERT INTO visit_schedule(id, owner, venue, service, due) VALUES(?,?,?,?,?)",
+            (job_id, owner, venue, service, due),
+        )
+        self.db.commit()
+
+    def scheduled_visits(self, *, owner=None, state="pending", due_by=None, limit=20):
+        sql = "SELECT id, owner, venue, service, due, state FROM visit_schedule WHERE state=?"
+        args = [state]
+        if owner is not None:
+            sql += " AND owner=?"
+            args.append(owner)
+        if due_by is not None:
+            sql += " AND due<=?"
+            args.append(due_by)
+        sql += " ORDER BY due, id LIMIT ?"
+        args.append(limit)
+        keys = ("id", "owner", "venue", "service", "due", "state")
+        return [dict(zip(keys, row)) for row in self.db.execute(sql, args)]
+
+    def recent_visit_times(self, owner, venue, service):
+        return [due for due, in self.db.execute(
+            "SELECT due FROM visit_schedule WHERE owner=? AND venue=? COLLATE NOCASE "
+            "AND service IS ? AND state!='cancelled' ORDER BY rowid DESC LIMIT 2",
+            (owner, venue, service),
+        )]
+
+    def change_schedule_state(self, job_id, owner, previous, state):
+        row = self.db.execute(
+            "UPDATE visit_schedule SET state=? WHERE id=? AND owner=? AND state=?",
+            (state, job_id, owner, previous),
+        )
+        self.db.commit()
+        return row.rowcount == 1
 
     # ---------- visit requests ----------
 

@@ -1,13 +1,19 @@
 """Telegram bot handlers."""
 
 import asyncio
+import json
 import logging
+import os
+import subprocess
+import time
 import secrets
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from functools import wraps
 from types import SimpleNamespace
 
 from aiogram import Router, types, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BufferedInputFile,
@@ -18,6 +24,7 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
+from .android_vm import AndroidVM
 from .config import config
 from .device import Device, DeviceError, CheckinCancelled
 from .storage import PlaceStore
@@ -26,7 +33,12 @@ log = logging.getLogger(__name__)
 
 router = Router()
 store = PlaceStore(config.db_path)
-device = Device(config.device_serial, config.allsports_pkg, config.device_pin)
+device = Device(
+    config.device_serial, config.allsports_pkg, config.device_pin,
+    profile=os.getenv("DEVICE_PROFILE", "phone"),
+)
+device.real_location = store.get_setting("fakegps", "1") != "1"
+android_vm = AndroidVM()
 
 # Pending venue picks per user: names discovered by /addplace.
 _pending_venues: dict[int, dict] = {}
@@ -34,14 +46,27 @@ _pending_venues: dict[int, dict] = {}
 # Last «Объекты» listing per user (Place rows, for nested actions).
 _pending_places: dict[int, list] = {}
 # Venue whose services were offered for the visit, per user.
-_pending_svc: dict[int, object] = {}
+_pending_svc: dict[int, dict] = {}
+_schedule_places: dict[int, dict] = {}
+_schedule_drafts: dict[int, dict] = {}
 # Service multi-select at venue registration, per user.
 _pending_svc_pick: dict[int, dict] = {}
 # Users asked to type a venue name (from «Добавить объект»).
 _awaiting_place_name: set[int] = set()
 _awaiting_name_for: dict[int, int] = {}
+_balance_comment_drafts: dict[int, dict] = {}
+_balance_comment_sending: set[str] = set()
 _awaiting_balance: dict[int, tuple[str, str]] = {}  # uid -> (venue, op)
 _awaiting_alias: dict[int, str] = {}  # uid -> venue name
+
+
+def _visit_name(venue: str) -> str:
+    """Owner-facing visit label. Keep the original venue key for routing."""
+    place = store.get(venue)
+    alias = (place.alias or "").strip() if place else ""
+    if alias and alias.casefold() != venue.strip().casefold():
+        return f"{alias} (All Sports: {venue})"
+    return venue
 
 
 def _pname(place) -> str:
@@ -76,14 +101,18 @@ def _parse_hours(text: str) -> int | None:
     except ValueError:
         return None
 # Geocoding candidates offered to each user.
-_pending_geo: dict[int, list] = {}
+_pending_geo: dict[int, tuple[str, str, list]] = {}
 # Live visit requests awaiting the admin decision, keyed by request id.
 _pending_req: dict[str, dict] = {}
 _checkin_lock = asyncio.Lock()
+_active_visit = False
+_visit_generation = 0
+_warmup_task = None
 # Admin restart picks when several requests are open.
 _pending_restart: dict[int, list] = {}
 
 BTN_CHECKIN = "Запросить визит"
+BTN_SCHEDULE = "Запланировать визит"
 BTN_PLACES = "Объекты"
 BTN_ADD_PLACE = "Добавить объект"
 BTN_SHOT = "Скриншот"
@@ -92,6 +121,7 @@ BTN_STOP = "Остановить визит"
 BTN_DUMP = "Дамп UI"
 BTN_UPDATE = "Обновить бота"
 BTN_SETTINGS = "Настройки"
+BTN_ANDROID = "Android"
 BTN_FORCE = "▶️ Запустить сразу"
 BTN_ADM_RESTART = "Перезапустить запрос"
 
@@ -105,11 +135,12 @@ def main_menu() -> ReplyKeyboardMarkup:
         pend = _pending_req.get(req["id"])
         if req["state"] == "waiting" and pend and pend["result"] is None:
             row1.append(KeyboardButton(text=BTN_FORCE))
-    row1.append(KeyboardButton(text=BTN_CHECKIN))
+    row1.extend([KeyboardButton(text=BTN_CHECKIN), KeyboardButton(text=BTN_SCHEDULE)])
     return ReplyKeyboardMarkup(
         keyboard=[
             row1,
-            [KeyboardButton(text=BTN_STOP), KeyboardButton(text=BTN_PLACES)],
+            [KeyboardButton(text=BTN_STOP), KeyboardButton(text=BTN_PLACES),
+             KeyboardButton(text=BTN_ANDROID)],
             [
                 KeyboardButton(text=BTN_SHOT),
                 KeyboardButton(text=BTN_UPDATE),
@@ -118,6 +149,7 @@ def main_menu() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
         is_persistent=True,
+        one_time_keyboard=False,
     )
 
 
@@ -150,21 +182,24 @@ async def _display_name(bot, tg_id: int) -> str:
 async def _broadcast(bot, venue: str, owner_uid: int, text: str,
                      exclude: set[int] | None = None,
                      reply_markup=None,
-                     notify_admins: bool = True) -> list[types.Message]:
+                     notify_admins: bool = True,
+                     keep: bool = False, owner_markup=None, owner_text: str | None = None) -> list[types.Message]:
     """Log an event to the request owner AND every venue admin at once.
 
     notify_admins=False keeps the copy owner-only — for progress noise
-    admins should never see."""
+    admins should never see. keep=True keeps the message out of cleanup."""
     targets = {owner_uid} | (
         set(store.admins_for(venue)) if notify_admins else set())
     targets -= (exclude or set())
     sent = []
     for uid in targets:
         try:
-            msg = await bot.send_message(uid, text,
-                                         reply_markup=reply_markup)
+            msg = await bot.send_message(uid, owner_text if uid == owner_uid and owner_text else text,
+                                         reply_markup=owner_markup if uid == owner_uid and owner_markup else reply_markup)
             sent.append(msg)
-            if uid != owner_uid:  # admin chats self-clean after 20 min
+            if keep:
+                _unlist(uid, "auto", msg.message_id)
+            elif uid != owner_uid:  # admin chats self-clean after 20 min
                 _autodelete(msg, 1200)
         except Exception:
             log.exception("broadcast to %s failed", uid)
@@ -199,15 +234,90 @@ def owner_only(handler):
     return wrapper
 
 
+def android_session(handler):
+    @wraps(handler)
+    async def wrapper(*args, **kwargs):
+        with android_vm.session():
+            return await handler(*args, **kwargs)
+    return wrapper
+
+
+def android_job(handler):
+    """Pause when the last Android operation finishes, even on failure."""
+    @wraps(handler)
+    async def wrapper(*args, **kwargs):
+        with android_vm.session():
+            try:
+                return await handler(*args, **kwargs)
+            finally:
+                android_vm.pause_after_session()
+    return wrapper
+
+
+def exclusive_device_ui(handler):
+    @wraps(handler)
+    async def wrapper(*args, **kwargs):
+        async with _checkin_lock:
+            return await handler(*args, **kwargs)
+    return wrapper
+
+
+def warm_android():
+    global _warmup_task
+    if _active_visit or not android_vm.url or (_warmup_task and not _warmup_task.done()):
+        return
+
+    async def warmup():
+        with android_vm.session():
+            try:
+                await run_in_thread(connect_device)
+            except DeviceError as error:
+                log.warning("Android prewarm failed: %s", error)
+
+    _warmup_task = asyncio.create_task(warmup())
+
+
+def connect_device():
+    try:
+        changed = android_vm.wake()
+    except Exception as error:
+        raise DeviceError(f"Proxmox VM unavailable: {error}") from error
+
+    deadline = time.monotonic() + (65 if android_vm.url else 0)
+    while True:
+        try:
+            result = device.connect()
+            if (device.profile != "redroid" and not changed) or device.boot_completed():
+                return result
+            error = DeviceError("Android is still booting")
+        except (DeviceError, OSError, subprocess.TimeoutExpired) as exc:
+            error = exc
+        if time.monotonic() >= deadline:
+            raise DeviceError(str(error))
+        time.sleep(2)
+
+
 def run_in_thread(fn, *a, **kw):
+    def call():
+        if fn is connect_device or getattr(fn, "__self__", None) is device:
+            # Keep the VM awake if a cancelled coroutine leaves a worker running.
+            with android_vm.session():
+                return fn(*a, **kw)
+        return fn(*a, **kw)
+
     loop = asyncio.get_running_loop()
-    return loop.run_in_executor(None, lambda: fn(*a, **kw))
+    return loop.run_in_executor(None, call)
+
+
+def _is_keyboard_anchor(chat_id: int, message_id: int) -> bool:
+    return store.get_setting(f"keyboard_anchor:{chat_id}", "") == str(message_id)
 
 
 async def _drop(msg) -> None:
     """Delete a transient bot message, ignoring failures."""
     try:
-        await msg.delete()
+        if not _is_keyboard_anchor(msg.chat.id, msg.message_id):
+            await msg.delete()
     except Exception:
         pass
 
@@ -224,7 +334,8 @@ async def _deleter_loop(bot) -> None:
         try:
             for chat_id, mid in store.due_deletes():
                 try:
-                    await bot.delete_message(chat_id, mid)
+                    if not _is_keyboard_anchor(chat_id, mid):
+                        await bot.delete_message(chat_id, mid)
                 except Exception:
                     pass
                 store.pop_delete(chat_id, mid)
@@ -245,9 +356,9 @@ async def _send_menu(m: types.Message, uid: int) -> None:
     """Re-anchor the reply keyboard: deleting the message that last
     carried reply_markup hides the keyboard, so keep it on one
     persistent 'menu' message — resend it fresh, track, untrack old."""
-    await _untrack(m.bot, uid, "menu")
     r = await m.answer("Выбери действие кнопкой ниже.",
                        reply_markup=main_menu())
+    await _untrack(m.bot, uid, "menu")
     _track(uid, "menu", r.message_id)
 
 
@@ -287,12 +398,23 @@ def wrap_sends(bot) -> None:
     m.answer() doesn't call bot.send_message — it builds a SendMessage
     method object executed through bot.session.make_request, so the
     reliable interception point is the session request middleware."""
+    def record_keyboard_anchor(message, markup):
+        if not isinstance(message, types.Message) or not isinstance(markup, ReplyKeyboardMarkup):
+            return
+        chat_id, message_id = message.chat.id, message.message_id
+        key = f"keyboard_anchor:{chat_id}"
+        previous = store.get_setting(key, "")
+        if not previous or message_id > int(previous):
+            store.set_setting(key, str(message_id))
+
     async def _track_outgoing(make_request, bot, method):
         response = await make_request(bot, method)
         try:
             result = getattr(response, "result", None)
             if isinstance(result, types.Message):
                 _track_more(result.chat.id, "auto", result.message_id)
+            message = response if isinstance(response, types.Message) else result
+            record_keyboard_anchor(message, getattr(method, "reply_markup", None))
         except Exception:
             pass
         return response
@@ -312,6 +434,7 @@ def wrap_sends(bot) -> None:
             msg = await _orig(*args, **kwargs)
             try:
                 if isinstance(msg, types.Message):
+                    record_keyboard_anchor(msg, kwargs.get("reply_markup"))
                     _track_more(msg.chat.id, "auto", msg.message_id)
             except Exception:
                 pass
@@ -325,12 +448,18 @@ async def _untrack(bot, uid: int, kind: str) -> None:
     raw = store.get_setting(f"trk:{uid}:{kind}", "")
     if not raw:
         return
-    for s in raw.split(","):
+    for item in raw.split(","):
         try:
-            await bot.delete_message(uid, int(s))
+            mid = int(item)
+            if _is_keyboard_anchor(uid, mid):
+                continue
+            await bot.delete_message(uid, mid)
+            _unlist(uid, kind, mid)
         except Exception:
-            pass
-    store.set_setting(f"trk:{uid}:{kind}", "")
+            try:
+                _unlist(uid, kind, int(item))
+            except ValueError:
+                pass
 
 
 async def _untrack_all(bot, uid: int, skip: frozenset = frozenset()) -> None:
@@ -370,7 +499,7 @@ async def _accept_invite(m: types.Message, token: str) -> None:
     who = await _display_name(m.bot, m.from_user.id)
     r = await m.answer(f"Ты принял приглашение — теперь ты администратор "
                        f"«{venue}».\nЗапросы на визит будут приходить сюда.",
-                       reply_markup=admin_menu())
+                       reply_markup=main_menu() if m.from_user.id in config.allowed_users else admin_menu())
     _autodelete(r, 1200)
     try:
         r = await m.bot.send_message(invited_by,
@@ -408,6 +537,52 @@ async def cmd_places(m: types.Message):
         "\n".join(lines) + "\n\nНажми на объект — откроются действия.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
+
+
+def _start_venue_draft(uid):
+    _pending_geo.pop(uid, None)
+    previous = _pending_venues.pop(uid, None)
+    if previous:
+        waiting = previous.get("selection")
+        if waiting and not waiting.done():
+            waiting.set_result(None)
+    _pending_svc_pick.pop(uid, None)
+    _awaiting_place_name.add(uid)
+
+
+def _draft_index(value, token, length):
+    actual, index = value.split(":", 1)
+    index = int(index)
+    if actual != token or not 0 <= index < length:
+        raise ValueError("Stale draft")
+    return index
+
+
+def rank_venues(venues, query):
+    wanted = norm_name(query)
+    if not wanted:
+        return venues
+    words = wanted.split()
+
+    def score(venue):
+        title = norm_name(venue[0])
+        if title == wanted:
+            return 3, 1.0
+        parts = title.split()
+        phrases = [" ".join(parts[i:i + len(words)])
+                   for i in range(len(parts) - len(words) + 1)]
+        if wanted in phrases:
+            return 2, 1.0
+        if len(wanted) < 4:
+            return 0, 0.0
+        similarity = max(
+            (SequenceMatcher(None, wanted, phrase, autojunk=False).ratio()
+             for phrase in [title, *phrases]),
+            default=0.0,
+        )
+        return (1, similarity) if similarity >= 0.75 else (0, 0.0)
+
+    return sorted(venues, key=score, reverse=True)
 
 
 def geocode(query: str, limit: int = 5) -> list[tuple[float, float, str]]:
@@ -490,6 +665,7 @@ async def cmd_addplace(m: types.Message, command: CommandObject):
                 reply_markup=main_menu(),
             )
         latitude, longitude, disp = found[0]
+        name = query
         await m.answer(
             f"Нашёл: {disp}\nКоординаты: {latitude}, {longitude}",
             reply_markup=main_menu(),
@@ -497,53 +673,158 @@ async def cmd_addplace(m: types.Message, command: CommandObject):
     await discover_venues(m, m.from_user.id, name, latitude, longitude)
 
 
+@exclusive_device_ui
+@android_job
 async def discover_venues(m: types.Message, uid: int, name: str,
                           latitude: float, longitude: float) -> None:
-    """Save the typed name if any, set the point and offer nearby venues."""
-    if name:
-        store.add(name, latitude, longitude)
-        await m.answer(f"Saved {name} ({latitude}, {longitude})", reply_markup=main_menu())
-
-    progress = await m.answer("Смотрю, какие заведения рядом с этой точкой…")
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        _awaiting_place_name.add(uid)
+        return await m.answer("Координаты вне допустимого диапазона. Пришли другую точку.")
+    _pending_geo.pop(uid, None)
+    _pending_svc_pick.pop(uid, None)
+    token = secrets.token_hex(4)
+    draft = {"token": token, "lat": latitude, "lon": longitude, "names": [], "query": name}
+    _pending_venues[uid] = draft
+    retry = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Повторить поиск", callback_data=f"venue_retry:{token}"),
+    ]])
+    progress = await m.answer("Ищу заведения рядом с Android…" if device.real_location
+                              else "Смотрю, какие заведения рядом с этой точкой…")
+    session = device.venue_discovery(latitude, longitude)
+    opened = False
+    stage = "открыть список"
     try:
-        await run_in_thread(device.connect)
-        names, shot = await run_in_thread(device.venues_near, latitude, longitude,
-                                 store.jitter_on())
-        if names:
-            _pending_venues[uid] = {
-                "names": names,
-                "lat": latitude,
-                "lon": longitude,
-                "saved_as": name or None,
-            }
-            listing = "\n".join(f"• {t} — {d}" for t, d in names)
-            buttons = [
-                [InlineKeyboardButton(text=t, callback_data=f"save:{i}")]
-                for i, (t, _d) in enumerate(names)
-            ]
-            await progress.edit_text(
-                "Заведения рядом с этой точкой:\n" + listing
-                + "\n\nНажми на нужное — сохраню объект под этим названием.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        await run_in_thread(connect_device)
+        xml = await run_in_thread(session.__enter__)
+        opened = True
+        names = rank_venues(await run_in_thread(device.read_nearby_venues, xml), name)
+        if _pending_venues.get(uid) is not draft:
+            return await progress.edit_text("Этот поиск заменён новым.")
+        if not names:
+            return await progress.edit_text(
+                "Рядом с этой точкой не нашлось заведений.", reply_markup=retry
             )
-        else:
-            await progress.edit_text("Список заведений не распарсился — вот скриншот.")
-            await m.answer_photo(
-                BufferedInputFile(shot, filename="venues.png"),
-                caption="Вход по локации",
-            )
-    except Exception as e:
-        log.exception("venues_near failed")
+        selection = draft["selection"] = asyncio.get_running_loop().create_future()
+        draft["names"] = names
+        buttons = [
+            [InlineKeyboardButton(text=f"{title[:48]} · {detail[:29]}", callback_data=f"save:{token}:{i}")]
+            for i, (title, detail) in enumerate(names)
+        ]
+        buttons.append([InlineKeyboardButton(text="Отмена", callback_data=f"venue_cancel:{token}")])
+        hint = "Сначала показаны близкие совпадения. Сверь название и адрес.\n" if name else ""
+        await progress.edit_text(
+            hint + "Выбери заведение. Список на Android останется открытым 75 секунд.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
         try:
-            await progress.edit_text(f"Не удалось открыть список: {e}")
-        except Exception:
-            await m.answer(f"Не удалось открыть список: {e}")
+            index = await asyncio.wait_for(selection, timeout=75)
+        except asyncio.TimeoutError:
+            return await progress.edit_text("Время выбора истекло.", reply_markup=retry)
+        if index is None or _pending_venues.get(uid) is not draft:
+            return await progress.edit_text("Поиск отменён.")
+        name, detail = names[index]
+        stage = "собрать услуги"
+        await progress.edit_text(f"Собираю услуги «{name}»…")
+        await run_in_thread(connect_device)
+        services = await run_in_thread(device.read_venue_services, name, detail, reverse=True)
+        if _pending_venues.get(uid) is not draft:
+            return await progress.edit_text("Этот поиск заменён новым.")
+        if not services:
+            return await progress.edit_text("На экране не нашёл услуг.", reply_markup=retry)
+        _pending_venues.pop(uid)
+        pick = _pending_svc_pick[uid] = {
+            "token": secrets.token_hex(4),
+            "place": (name, latitude, longitude, detail),
+            "services": list(services),
+            "service_types": services,
+            "chosen": set(),
+        }
+        await _render_service_pick(progress, pick)
+    except Exception as error:
+        log.exception("Venue discovery failed at %s", stage)
+        await progress.edit_text(f"Не удалось {stage}: {error}", reply_markup=retry)
+    finally:
+        if opened:
+            try:
+                await run_in_thread(connect_device)
+            finally:
+                await run_in_thread(session.__exit__, None, None, None)
+
+
+@router.callback_query(F.data.startswith("venue_cancel:"))
+async def callback_cancel_venue(c: types.CallbackQuery):
+    uid = c.from_user.id
+    if uid not in config.allowed_users:
+        return await c.answer()
+    draft = _pending_venues.get(uid)
+    if not draft or c.data != f"venue_cancel:{draft['token']}":
+        return await c.answer("Поиск устарел.", show_alert=True)
+    selection = draft.get("selection")
+    if not selection or selection.done():
+        return await c.answer("Выбор уже обработан.")
+    _pending_venues.pop(uid)
+    selection.set_result(None)
+    await c.answer("Поиск отменён.")
+
+
+@router.callback_query(F.data.startswith("venue_retry:"))
+async def callback_retry_venue(c: types.CallbackQuery):
+    uid = c.from_user.id
+    if uid not in config.allowed_users:
+        return await c.answer()
+    draft = _pending_venues.get(uid)
+    if not draft or c.data != f"venue_retry:{draft['token']}":
+        return await c.answer("Поиск устарел.", show_alert=True)
+    _pending_venues.pop(uid, None)
+    await c.answer()
+    await _drop(c.message)
+    await discover_venues(c.message, uid, draft["query"], draft["lat"], draft["lon"])
+
+
+def _service_label(name: str, kind: str | None, *, picker=False) -> str:
+    if kind == "plus":
+        return ("➕ ПЛЮС · " if picker else "➕ ") + name
+    if kind is None:
+        return f"❔ {name}"
+    return name
+
+
+def _service_rows(services, kinds, token, plus, *, item_action, page_action, chosen=()):
+    plus_count = sum(kinds.get(s) == "plus" for s in services)
+    buttons = [
+        [InlineKeyboardButton(
+            text=("✅ " if i in chosen else "") + _service_label(s, kinds.get(s), picker=True),
+            callback_data=f"{item_action}:{token}:{i}",
+        )]
+        for i, s in enumerate(services)
+        if (kinds.get(s) == "plus") == plus
+    ]
+    if plus:
+        buttons.append([InlineKeyboardButton(text="← Остальные услуги",
+                                             callback_data=f"{page_action}:{token}:main")])
+    elif plus_count:
+        picked = sum(kinds.get(services[i]) == "plus" for i in chosen)
+        label = f"➕ Услуги с плюсом ({plus_count})"
+        if picked:
+            label += f" · ✅ {picked}"
+        buttons.append([InlineKeyboardButton(text=label,
+                                             callback_data=f"{page_action}:{token}:plus")])
+    return buttons
+
+
+def _menu_page(data, draft, action):
+    if not draft:
+        return None
+    for page in ("main", "plus"):
+        if data == f"{action}:{draft['token']}:{page}":
+            return page == "plus"
+    return None
 
 
 def _place_card(place) -> tuple[str, InlineKeyboardMarkup, int]:
     places = store.list()
     idx = next((i for i, p in enumerate(places) if p.name == place.name), -1)
-    services = "\n".join(f"  • {x}" for x in place.services) or "  —"
+    services = "\n".join(f"  • {_service_label(x, place.service_types.get(x))}" for x in place.services) or "  —"
     bal = (f"💳 Баланс: {_fmt_min(place.balance_min)}\n"
            if place.balance_track else "")
     canonical = (f"В Allsports: {place.name}\n" if place.alias else "")
@@ -592,8 +873,162 @@ def _resolve_place(c: types.CallbackQuery, prefix: str):
         return None
 
 
+def _balance_event(event_id):
+    return json.loads(store.get_setting(f"balance_notice:{event_id}", "null"))
+
+
+def _save_balance_event(event_id, event):
+    store.set_setting(f"balance_notice:{event_id}", json.dumps(event, ensure_ascii=False))
+
+
+async def _notify_balance_change(bot, venue, uid, text, comment):
+    if comment:
+        await _broadcast(bot, venue, uid, text + f"\n💬 Комментарий: {comment}", keep=True)
+        return
+    event_id = secrets.token_hex(8)
+    event = {"owner": uid, "venue": venue, "text": text, "created": time.time(),
+             "copies": {}, "comment": "", "done": []}
+    _save_balance_event(event_id, event)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="💬 Добавить комментарий", callback_data=f"balnote:{event_id}",
+    )]])
+    for notice in await _broadcast(bot, venue, uid, text, keep=True, owner_markup=keyboard):
+        event["copies"][str(notice.chat.id)] = notice.message_id
+    _save_balance_event(event_id, event)
+
+
+def _balance_note_keyboard(draft, ready):
+    rows = []
+    if ready:
+        rows.append([InlineKeyboardButton(text="Отправить", callback_data=f"balnotesend:{draft['token']}")])
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data=f"balnotecancel:{draft['token']}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("balnote:"))
+async def callback_balance_note(c: types.CallbackQuery):
+    uid = c.from_user.id
+    if uid not in config.allowed_users or not isinstance(c.message, types.Message):
+        return await c.answer()
+    event_id = c.data.removeprefix("balnote:")
+    event = _balance_event(event_id)
+    if not event or event["owner"] != uid or event.get("complete"):
+        return await c.answer("Для этого уведомления комментарий недоступен.", show_alert=True)
+    if event_id in _balance_comment_sending:
+        return await c.answer("Комментарий уже отправляется.")
+    if not event["copies"]:
+        return await c.answer("Уведомление ещё отправляется. Попробуйте чуть позже.")
+    _awaiting_balance.pop(uid, None)
+    draft = {"event": event_id, "token": secrets.token_hex(8), "text": event["comment"]}
+    _balance_comment_drafts[uid] = draft
+    await c.answer()
+    if draft["text"]:
+        await c.message.answer("Повторить отправку комментария?\n\n" + draft["text"],
+                               reply_markup=_balance_note_keyboard(draft, True))
+    else:
+        await c.message.answer("Введи комментарий к изменению баланса.",
+                               reply_markup=_balance_note_keyboard(draft, False))
+
+
+@router.callback_query(F.data.startswith("balnotecancel:"))
+async def callback_balance_note_cancel(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _balance_comment_drafts.get(uid)
+    if uid not in config.allowed_users or not draft or c.data != f"balnotecancel:{draft['token']}":
+        return await c.answer("Черновик устарел.")
+    if draft["event"] in _balance_comment_sending:
+        return await c.answer("Комментарий уже отправляется.")
+    _balance_comment_drafts.pop(uid)
+    await c.answer("Отменено.")
+    await _drop(c.message)
+
+
+async def _edit_balance_notice(bot, chat_id, message_id, text):
+    try:
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+    except TelegramBadRequest as error:
+        if "message is not modified" not in str(error).lower():
+            raise
+
+
+async def _replace_balance_notice(bot, chat_id, old_id, text, created):
+    if time.time() - created >= 47 * 3600:
+        await _edit_balance_notice(bot, chat_id, old_id, text)
+        return old_id
+    msg = await bot.send_message(chat_id, text)
+    _unlist(chat_id, "auto", msg.message_id)
+    try:
+        await bot.delete_message(chat_id, old_id)
+    except TelegramBadRequest as error:
+        if "message to delete not found" not in str(error).lower():
+            try:
+                await _edit_balance_notice(bot, chat_id, old_id, text)
+            except Exception:
+                await bot.delete_message(chat_id, msg.message_id)
+                raise
+            await bot.delete_message(chat_id, msg.message_id)
+            return old_id
+    except Exception:
+        await bot.delete_message(chat_id, msg.message_id)
+        raise
+    return msg.message_id
+
+
+@router.callback_query(F.data.startswith("balnotesend:"))
+async def callback_balance_note_send(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _balance_comment_drafts.get(uid)
+    if uid not in config.allowed_users or not draft or not draft["text"] or c.data != f"balnotesend:{draft['token']}":
+        return await c.answer("Черновик устарел.")
+    event_id = draft["event"]
+    event = _balance_event(event_id)
+    if not event or event["owner"] != uid or event.get("complete"):
+        return await c.answer("Комментарий уже отправлен или уведомление недоступно.")
+    if event_id in _balance_comment_sending:
+        return await c.answer("Комментарий уже отправляется.")
+    _balance_comment_sending.add(event_id)
+    try:
+        await c.answer()
+        comment = event["comment"] or draft["text"]
+        event["comment"] = comment
+        _save_balance_event(event_id, event)
+        text = event["text"] + f"\n💬 Комментарий: {comment}"
+        admins = set(store.admins_for(event["venue"])) - {uid}
+        failed = 0
+        for chat, mid in event["copies"].items():
+            chat_id = int(chat)
+            if chat in event["done"] or (chat_id != uid and chat_id not in admins):
+                continue
+            try:
+                if chat_id == uid:
+                    await _edit_balance_notice(c.bot, uid, mid, text)
+                else:
+                    event["copies"][chat] = await _replace_balance_notice(
+                        c.bot, chat_id, mid, text, event["created"],
+                    )
+            except Exception:
+                failed += 1
+                log.exception("Could not update balance notification %s", event_id)
+                continue
+            event["done"].append(chat)
+            _save_balance_event(event_id, event)
+        if failed:
+            await c.message.edit_text(
+                f"Не удалось обновить {failed} уведомлений. Повторить отправку?",
+                reply_markup=_balance_note_keyboard(draft, True),
+            )
+        else:
+            event["complete"] = True
+            _save_balance_event(event_id, event)
+            if _balance_comment_drafts.get(uid) is draft:
+                _balance_comment_drafts.pop(uid)
+            await c.message.edit_text("Комментарий добавлен. Баланс не изменился.")
+    finally:
+        _balance_comment_sending.discard(event_id)
+
+
 async def _apply_balance(bot, uid: int, venue: str, op: str,
-                         minutes: int) -> str:
+                         minutes: int, comment: str = "") -> str:
     place = store.get(venue)
     if not place:
         return f"Объект «{venue}» не найден."
@@ -602,30 +1037,24 @@ async def _apply_balance(bot, uid: int, venue: str, op: str,
     if op == "add":
         nb = store.add_balance(venue, minutes)
         store.log_balance(venue, minutes, "manual")
-        await _broadcast(
-            bot, venue, uid,
-            f"⏱ Пополнение по «{venue}»: +{_fmt_min(minutes)}. "
-            f"Баланс: {_fmt_min(nb)}.",
-            exclude={uid})
+        await _notify_balance_change(
+            bot, venue, uid, f"⏱ Пополнение по «{venue}»: +{_fmt_min(minutes)}. "
+            f"Баланс: {_fmt_min(nb)}.", comment)
         return f"💳 +{_fmt_min(minutes)} → баланс «{venue}»: {_fmt_min(nb)}"
     if op == "sub":
         nb = store.add_balance(venue, -minutes)
         store.log_balance(venue, -minutes, "manual")
-        await _broadcast(
-            bot, venue, uid,
-            f"⏱ Списание по «{venue}»: −{_fmt_min(minutes)}. "
-            f"Остаток: {_fmt_min(nb)}.",
-            exclude={uid})
+        await _notify_balance_change(
+            bot, venue, uid, f"⏱ Списание по «{venue}»: −{_fmt_min(minutes)}. "
+            f"Остаток: {_fmt_min(nb)}.", comment)
         return (f"💳 −{_fmt_min(minutes)} → баланс «{venue}»: "
                 f"{_fmt_min(nb)}\nАдминистраторы уведомлены.")
     prev = place.balance_min
     store.set_balance(venue, minutes)
     store.log_balance(venue, minutes - prev, "correct")
-    await _broadcast(
-        bot, venue, uid,
-        f"⏱ Коррекция баланса «{venue}»: {_fmt_min(prev)} → "
-        f"{_fmt_min(minutes)}.",
-        exclude={uid})
+    await _notify_balance_change(
+        bot, venue, uid, f"⏱ Коррекция баланса «{venue}»: {_fmt_min(prev)} → "
+        f"{_fmt_min(minutes)}.", comment)
     return f"💳 Баланс «{venue}» установлен: {_fmt_min(minutes)}"
 
 
@@ -760,7 +1189,9 @@ async def callback_balance_custom(c: types.CallbackQuery):
     _awaiting_balance[c.from_user.id] = (place.name, op)
     await c.message.edit_text(
         f"{_BAL_OPS.get(op, 'Сумма')} — «{place.name}».\n"
-        "Напиши количество часов (например, 1.5 или 2):")
+        "Напиши сумму, например: 1.5 или 45 мин.\n"
+        "Чтобы добавить комментарий для администраторов, напиши через |:\n"
+        "1.5 | За групповое занятие")
     await c.answer()
 
 
@@ -807,7 +1238,7 @@ async def callback_places_back(c: types.CallbackQuery):
 async def callback_add_place(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
-    _awaiting_place_name.add(c.from_user.id)
+    _start_venue_draft(c.from_user.id)
     await c.answer()
     await c.message.answer(
         "Напиши название заведения — найду его на карте и предложу варианты.\n"
@@ -939,6 +1370,8 @@ async def callback_visit(c: types.CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("svcedit:"))
+@exclusive_device_ui
+@android_job
 async def callback_edit_services(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
@@ -950,7 +1383,7 @@ async def callback_edit_services(c: types.CallbackQuery):
     await c.answer()
     prog = await c.message.edit_text(f"Собираю услуги «{place.name}»…")
     try:
-        await run_in_thread(device.connect)
+        await run_in_thread(connect_device)
         services = await run_in_thread(
             device.services_of_venue, place.name, place.lat, place.lon,
             store.jitter_on())
@@ -959,13 +1392,16 @@ async def callback_edit_services(c: types.CallbackQuery):
         return await prog.edit_text(f"Не удалось собрать услуги: {e}")
     if not services:
         return await prog.edit_text("Услуги не распарсились.")
-    _pending_svc_pick[c.from_user.id] = {
+    store.refresh_service_types(place.name, services)
+    draft = _pending_svc_pick[c.from_user.id] = {
+        "token": secrets.token_hex(4),
+        "editing": True,
         "place": (place.name, place.lat, place.lon, place.address),
-        "services": services,
+        "services": list(services),
+        "service_types": services,
         "chosen": {i for i, s in enumerate(services) if s in place.services},
     }
-    await _render_service_pick(prog, place.name, services,
-                               _pending_svc_pick[c.from_user.id]["chosen"])
+    await _render_service_pick(prog, draft)
 
 
 @router.callback_query(F.data.startswith("del:"))
@@ -987,64 +1423,53 @@ async def callback_del_place(c: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("save:"))
 async def callback_save_place(c: types.CallbackQuery):
-    if c.from_user.id not in config.allowed_users:
+    uid = c.from_user.id
+    if uid not in config.allowed_users:
         return await c.answer()
-    pend = _pending_venues.get(c.from_user.id)
+    draft = _pending_venues.get(uid)
+    if not draft:
+        return await c.answer("Список устарел — начни поиск заново.", show_alert=True)
     try:
-        name, detail = pend["names"][int(c.data.removeprefix("save:"))]
-        lat, lon = pend["lat"], pend["lon"]
-    except (TypeError, KeyError, IndexError, ValueError):
-        return await c.answer(
-            "Список устарел — отправь /addplace заново.", show_alert=True
-        )
-    store.add(name, lat, lon, address=detail)
-    if pend.get("saved_as") and pend["saved_as"] != name:
-        store.remove(pend["saved_as"])
-    pend["saved_as"] = name
-    await c.answer(f"Сохранено: {name}")
-    await _drop(c.message)
-    await c.message.answer(
-        f"Сохранено: {name}\n"
-        f"Адрес: {detail}\n"
-        f"Координаты: {lat}, {lon}\n"
-        f"Ищется в списке как: «{norm_name(name)}»",
-        reply_markup=main_menu(),
-    )
-
-    prog = await c.message.answer("Собираю услуги заведения…")
-    try:
-        await run_in_thread(device.connect)
-        services = await run_in_thread(device.services_of_venue, name, lat, lon,
-                                       store.jitter_on())
-    except Exception as e:
-        log.exception("services_of_venue failed")
-        return await prog.edit_text(f"Не удалось собрать услуги: {e}")
-    if not services:
-        return await prog.edit_text("Услуги не распарсились.")
-
-    _pending_svc_pick[c.from_user.id] = {
-        "place": (name, lat, lon, detail),
-        "services": services,
-        "chosen": set(),
-        "delete_on_cancel": True,  # registration in-flight → abort removes draft
-    }
-    await _render_service_pick(prog, name, services, set())
+        i = _draft_index(c.data.removeprefix("save:"), draft["token"], len(draft["names"]))
+    except (ValueError, KeyError):
+        return await c.answer("Список устарел — начни поиск заново.", show_alert=True)
+    selection = draft.get("selection")
+    if not selection or selection.done():
+        return await c.answer("Выбор уже обработан или время истекло.", show_alert=True)
+    if store.get(draft["names"][i][0]) is not None:
+        return await c.answer("Объект уже сохранён. Услуги можно изменить из карточки объекта.",
+                              show_alert=True)
+    selection.set_result(i)
+    await c.answer()
 
 
-async def _render_service_pick(prog, venue: str, services: list[str], chosen: set):
-    buttons = [
-        [InlineKeyboardButton(
-            text=("✅ " if i in chosen else "") + s,
-            callback_data=f"svcpick:{i}",
-        )]
-        for i, s in enumerate(services)
-    ]
-    buttons.append([InlineKeyboardButton(text="Готово", callback_data="svcdone"),
-                    InlineKeyboardButton(text="Отмена", callback_data="svccancel")])
+async def _render_service_pick(prog, draft):
+    venue = draft["place"][0]
+    services, chosen, token = draft["services"], draft["chosen"], draft["token"]
+    plus = draft.get("plus", False)
+    buttons = _service_rows(services, draft["service_types"], token, plus, item_action="svcpick",
+                            page_action="svcpage", chosen=chosen)
+    buttons.append([InlineKeyboardButton(text="Готово", callback_data=f"svcdone:{token}"),
+                    InlineKeyboardButton(text="Отмена", callback_data=f"svccancel:{token}")])
     await prog.edit_text(
-        f"Услуги «{venue}» — отметь нужные и жми «Готово»:",
+        f"{'➕ Услуги с плюсом' if plus else 'Услуги'} «{venue}» — "
+        f"отметь нужные и жми «Готово». Выбрано всего: {len(chosen)}.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
+
+
+@router.callback_query(F.data.startswith("svcpage:"))
+async def callback_svc_page(c: types.CallbackQuery):
+    if c.from_user.id not in config.allowed_users:
+        return await c.answer()
+    draft = _pending_svc_pick.get(c.from_user.id)
+    plus = _menu_page(c.data, draft, "svcpage")
+    if plus is None:
+        return await c.answer("Список устарел.", show_alert=True)
+    await c.answer()
+    if draft.get("plus", False) != plus:
+        draft["plus"] = plus
+        await _render_service_pick(c.message, draft)
 
 
 @router.callback_query(F.data.startswith("svcpick:"))
@@ -1053,45 +1478,49 @@ async def callback_svc_pick(c: types.CallbackQuery):
         return await c.answer()
     pend = _pending_svc_pick.get(c.from_user.id)
     try:
-        i = int(c.data.removeprefix("svcpick:"))
-        pend["services"][i]
+        i = _draft_index(c.data.removeprefix("svcpick:"), pend["token"], len(pend["services"]))
     except (TypeError, KeyError, IndexError, ValueError):
         return await c.answer("Список устарел.", show_alert=True)
     pend["chosen"].symmetric_difference_update({i})
-    venue = pend["place"][0]
-    await _render_service_pick(c.message, venue, pend["services"], pend["chosen"])
+    await _render_service_pick(c.message, pend)
     await c.answer()
 
 
-@router.callback_query(F.data == "svcdone")
+@router.callback_query(F.data.startswith("svcdone:"))
 async def callback_svc_done(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
-    pend = _pending_svc_pick.pop(c.from_user.id, None)
-    if not pend:
+    uid = c.from_user.id
+    pend = _pending_svc_pick.get(uid)
+    if not pend or c.data != f"svcdone:{pend['token']}":
         return await c.answer("Список устарел.", show_alert=True)
     name, lat, lon, detail = pend["place"]
+    current = store.get(name)
+    if bool(current) != bool(pend.get("editing")):
+        return await c.answer("Список объектов изменился. Начни заново.", show_alert=True)
     chosen = [s for i, s in enumerate(pend["services"]) if i in pend["chosen"]]
-    store.add(name, lat, lon, address=detail, services=chosen)
-    listing = "\n".join(f"• {s}" for s in chosen) or "— не выбраны"
-    await c.message.edit_text(f"Услуги «{name}» сохранены:\n" + listing)
+    if current:
+        lat, lon, detail = current.lat, current.lon, current.address
+    store.add(name, lat, lon, address=detail, services=chosen, service_types=pend["service_types"])
+    _pending_svc_pick.pop(uid)
+    listing = "\n".join(f"• {_service_label(s, pend['service_types'].get(s))}" for s in chosen) or "— не выбраны"
+    await c.message.edit_text(f"Объект «{name}» сохранён. Услуги:\n" + listing)
     await c.answer("Сохранено")
 
 
-@router.callback_query(F.data == "svccancel")
+@router.callback_query(F.data.startswith("svccancel:"))
 async def callback_svc_cancel(c: types.CallbackQuery):
-    if c.from_user.id not in config.allowed_users:
+    uid = c.from_user.id
+    if uid not in config.allowed_users:
         return await c.answer()
-    pend = _pending_svc_pick.pop(c.from_user.id, None)
-    if not pend:
+    pend = _pending_svc_pick.get(uid)
+    if not pend or c.data != f"svccancel:{pend['token']}":
         return await c.answer("Список устарел.", show_alert=True)
+    _pending_svc_pick.pop(uid)
     name = pend["place"][0]
-    if pend.get("delete_on_cancel"):
-        store.remove(name)
-        await c.message.edit_text(f"Отменено — объект «{name}» не сохранён.")
-    else:
-        await c.message.edit_text(
-            f"Отменено — услуги «{name}» остались без изменений.")
+    text = (f"Отменено — услуги «{name}» остались без изменений."
+            if pend.get("editing") else f"Отменено — объект «{name}» не сохранён.")
+    await c.message.edit_text(text)
     await c.answer("Отменено")
 
 
@@ -1117,45 +1546,118 @@ async def cmd_checkin(m: types.Message, command: CommandObject):
     await offer_services(m, m.from_user.id, place)
 
 
-async def offer_services(m: types.Message, uid: int, place) -> None:
-    """Pick a saved service first when the venue has any, else check in."""
-    if place.services:
-        _pending_svc[uid] = place
-        buttons = [
-            [InlineKeyboardButton(text=s, callback_data=f"svc:{i}")]
-            for i, s in enumerate(place.services)
-        ]
-        await m.answer(
-            f"{place.name}: выбери услугу",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        )
-    else:
-        await perform_checkin(m, place)
+def _visit_service_panel(draft):
+    place = draft["place"]
+    rows = [
+        [InlineKeyboardButton(
+            text=_service_label(service, place.service_types.get(service)),
+            callback_data=f"svc:{draft['token']}:{i}",
+        )]
+        for i, service in enumerate(place.services)
+    ]
+    text = f"«{place.name}»: выбери услугу"
+    if any(name not in place.service_types for name in place.services):
+        text += "\n❔ Тип не проверен. Его можно обновить в карточке объекта."
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def offer_services(m: types.Message, uid: int, place, *, scheduled=False) -> None:
+    if scheduled and not place.services:
+        return await _offer_schedule_time(m, uid, place.name, None)
+    if not scheduled:
+        warm_android()
+    if not place.services:
+        return await perform_checkin(m, place)
+    draft = _pending_svc[uid] = {"place": place, "token": secrets.token_hex(4), "scheduled": scheduled}
+    text, keyboard = _visit_service_panel(draft)
+    await m.answer(text, reply_markup=keyboard)
+
+
+_manual_sessions: dict[tuple[int, str], asyncio.Event] = {}
+
+
+@router.callback_query(F.data.startswith("manualdone:"))
+async def manual_done(c: types.CallbackQuery):
+    event = _manual_sessions.get((c.from_user.id, c.data.split(":", 1)[1]))
+    if event is None:
+        return await c.answer("Сеанс уже завершён.")
+    event.set()
+    await c.answer()
+
+
+async def _manual_plus(m, uid, venue, service):
+    if _checkin_lock.locked() or _pending_req:
+        return await m.answer("Android занят. Выберите услугу позже.")
+    async with _checkin_lock:
+        with android_vm.session():
+            await m.answer("Открываю All Sports для ручного визита…")
+            try:
+                await run_in_thread(connect_device)
+                await run_in_thread(device.open_allsports)
+            except Exception:
+                log.exception("Manual All Sports launch failed")
+                return await m.answer("Не удалось открыть All Sports. Проверьте Android. Запрос не отправлен.")
+            try:
+                opened = await run_in_thread(device.open_catalog_venue, venue)
+            except Exception:
+                log.exception("Could not verify manual venue card")
+                opened = False
+            hint = ("Карточка открыта. Выберите услугу" if opened else
+                    "Карточку подтвердить не удалось. Выберите заведение и услугу")
+            token = secrets.token_hex(6)
+            done = asyncio.Event()
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Завершить ручной сеанс", callback_data=f"manualdone:{token}")
+            ]])
+            text = (f"➕ {_visit_name(venue)}\n{service}\n"
+                    f"Откройте «Android Redroid» на рабочем столе. {hint} "
+                    "в All Sports и отправьте запрос вручную. Бот ждёт 10 минут.")
+            _manual_sessions[uid, token] = done
+            try:
+                notice = await m.answer(text, reply_markup=keyboard)
+                try:
+                    await asyncio.wait_for(done.wait(), 600)
+                except asyncio.TimeoutError:
+                    pass
+            finally:
+                _manual_sessions.pop((uid, token), None)
+            await notice.edit_text(f"Ручной сеанс завершён.\n{_visit_name(venue)} · {service}")
 
 
 @router.callback_query(F.data.startswith("svc:"))
 async def callback_service(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
-    place = _pending_svc.get(c.from_user.id)
+    draft = _pending_svc.get(c.from_user.id)
     try:
-        service = place.services[int(c.data.removeprefix("svc:"))]
-    except (AttributeError, IndexError, ValueError):
-        return await c.answer(
-            "Список устарел — выбери объект заново.", show_alert=True
-        )
+        place = draft["place"]
+        index = _draft_index(c.data.removeprefix("svc:"), draft["token"], len(place.services))
+        service = place.services[index]
+    except (TypeError, KeyError, ValueError):
+        return await c.answer("Список устарел — выбери объект заново.", show_alert=True)
+    current = store.get(place.name)
+    if not current or service not in current.services:
+        return await c.answer("Список изменился. Выберите объект заново.", show_alert=True)
+    if current.service_types.get(service) == "plus" and not device.real_location:
+        if draft.get("scheduled"):
+            return await c.answer("Для планирования «Плюс» отключите FakeGPS в настройках.",
+                                  show_alert=True)
+        if _checkin_lock.locked() or _pending_req:
+            return await c.answer("Android занят. Завершите текущий визит.", show_alert=True)
+        _pending_svc.pop(c.from_user.id)
+        await c.answer("Открываю All Sports")
+        await _drop(c.message)
+        return await _manual_plus(c.message, c.from_user.id, current.name, service)
+    _pending_svc.pop(c.from_user.id, None)
     await c.answer(service)
     await _drop(c.message)
+    if draft.get("scheduled"):
+        return await _offer_schedule_time(c.message, c.from_user.id, place.name, service)
     await perform_checkin(c.message, place, service)
 
 
 async def perform_checkin(m: types.Message, place, service: str | None = None):
-    uid = m.chat.id
-    admins = store.admins_for(place.name)
-    if admins:
-        await _request_admin_ready(m, place, service, admins)
-        return
-    await _run_checkin(m, place, service)
+    await _run_checkin(m, place, service, admins=store.admins_for(place.name))
 
 
 def _req_kb(req_id: str) -> InlineKeyboardMarkup:
@@ -1165,75 +1667,137 @@ def _req_kb(req_id: str) -> InlineKeyboardMarkup:
     ]])
 
 
-async def _request_admin_ready(m, place, service, admins) -> None:
-    """Ping every venue admin; run the check-in once one confirms
-    or the owner force-starts. Wait until 22:30 (UTC+3)."""
+def _save_invitation(req_id, pending):
+    store.set_setting("invitation:" + req_id, json.dumps({
+        "deadline": pending["deadline"], "messages": pending["messages"],
+        "declined": list(pending["declined"]), "owner_mid": pending["owner_mid"],
+    }))
+
+
+def _make_invitation(owner, deadline):
+    return {"event": asyncio.Event(), "result": None, "declined": set(),
+            "owner": owner, "messages": {}, "owner_mid": None, "deadline": deadline}
+
+
+async def _remove_invitation(bot, aid, mid):
+    try:
+        await bot.delete_message(aid, mid)
+    except Exception:
+        try:
+            await bot.edit_message_reply_markup(chat_id=aid, message_id=mid, reply_markup=None)
+        except Exception:
+            log.warning("Could not clear closed invitation buttons")
+            store.schedule_delete(aid, mid, 60)
+            return
+    store.pop_delete(aid, mid)
+    _unlist(aid, "auto", mid)
+
+
+async def _finish_invitation(bot, req_id, pending):
+    for aid, mid in list(pending["messages"].items()):
+        await _remove_invitation(bot, aid, mid)
+    if pending["owner_mid"] and not _is_keyboard_anchor(pending["owner"], pending["owner_mid"]):
+        await _remove_invitation(bot, pending["owner"], pending["owner_mid"])
+    store.db.execute("DELETE FROM settings WHERE key=?", ("invitation:" + req_id,))
+    store.db.commit()
+
+
+async def _wait_invitation(pending):
+    remaining = pending["deadline"] - time.time()
+    if remaining > 0 and pending["result"] is None:
+        try:
+            await asyncio.wait_for(pending["event"].wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
+    if pending["result"] is None:
+        pending["result"] = "timeout"
+    return pending["result"]
+
+
+async def _request_admin_ready(m, place, service, admins, req_id, notified) -> tuple[bool, asyncio.Task | None]:
     uid = m.chat.id
-    req_id = secrets.token_hex(4)
     svc = f" · {service}" if service else ""
+    seconds = _secs_until_close()
+    if seconds <= 0:
+        raise DeviceError("Приём запросов на сегодня завершён в 22:30 по Минску.")
+    if _pending_req:
+        raise DeviceError("Сначала закройте предыдущий запрос.")
     store.close_open_requests()
     store.put_request(req_id, place.name, service or "", uid, "waiting")
-    _pending_req[req_id] = {"event": asyncio.Event(), "result": None,
-                            "declined": set(), "owner": uid}
+    pending = _make_invitation(uid, time.time() + seconds)
+    _pending_req[req_id] = pending
+    _save_invitation(req_id, pending)
 
     kb = _req_kb(req_id)
-    # m.from_user can be the bot itself when the flow started from a
-    # callback on a bot message — resolve the owner's profile instead.
-    owner_name = await _display_name(m.bot, uid)
-    what = service or place.name
-    text = (f"Привет. Давай отметим «{what}» от {owner_name}.\n"
-            f"Заведение: «{place.name}» — готов подтвердить?")
-    for aid in admins:
-        try:
-            await _untrack(m.bot, aid, "admreq")
-            r = await m.bot.send_message(aid, text, reply_markup=kb)
-            _track(aid, "admreq", r.message_id)
-            _autodelete(r, 1200)
-        except Exception:
-            pass
-    # Admins already have the detailed ping above — no extra 📨 copy.
-    # One message carries the keyboard; the force-launch action sits
-    # in the keyboard itself while the request is waiting.
-    await _untrack(m.bot, uid, "req")
-    r = await m.answer(
-        f"📨 Запрос отправлен администраторам «{_pname(place)}»{svc}.\n"
-        "⏳ Жду готовности до 22:30.",
-        reply_markup=main_menu())
-    _track_more(uid, "req", r.message_id)
-
-    wait_s = _secs_until_close()
     try:
-        try:
-            await asyncio.wait_for(
-                _pending_req[req_id]["event"].wait(), timeout=wait_s or 1)
-            result = _pending_req[req_id]["result"]
-        except asyncio.TimeoutError:
-            result = "timeout"
+        owner_name = await _display_name(m.bot, uid)
+        what = service or place.name
+        text = (f"Привет. Давай отметим «{what}» от {owner_name}.\n"
+                f"Заведение: «{place.name}» — готов подтвердить?\n"
+                "Ответить можно до 22:30 по Минску.")
+        pending["sending"] = True
+        for aid in set(admins):
+            if pending["result"] is not None or time.time() >= pending["deadline"]:
+                break
+            try:
+                notice = await m.bot.send_message(aid, text, reply_markup=kb)
+            except Exception:
+                log.exception("Could not deliver venue invitation")
+                continue
+            notified.add(aid)
+            pending["messages"][aid] = notice.message_id
+            _unlist(aid, "auto", notice.message_id)
+            store.pop_delete(aid, notice.message_id)
+            _save_invitation(req_id, pending)
+        pending["sending"] = False
+        if not notified and pending["result"] is None:
+            raise DeviceError("Не удалось отправить запрос готовности администраторам.")
+        if notified and pending["declined"] >= notified and pending["result"] is None:
+            pending["result"] = "declined"
+        if pending["result"] is None:
+            try:
+                await _untrack(m.bot, uid, "req")
+                r = await m.answer(
+                    f"📨 Запрос отправлен администраторам «{_visit_name(place.name)}»{svc}.\n"
+                    "⏳ Жду готовности до 22:30 по Минску.",
+                    reply_markup=main_menu())
+            except Exception:
+                log.exception("Could not display waiting status to the request owner")
+            else:
+                pending["owner_mid"] = r.message_id
+                _track_more(uid, "req", r.message_id)
+                _save_invitation(req_id, pending)
+        result = await _wait_invitation(pending)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        store.set_request_state(req_id, "closed")
+        await _finish_invitation(m.bot, req_id, pending)
+        raise
     finally:
         _pending_req.pop(req_id, None)
-    for aid in admins:
-        try:
-            await _untrack(m.bot, aid, "admreq")
-        except Exception:
-            pass
-    await _drop(r)  # the waiting message is stale in every outcome
+
+    async def finish_messages():
+        await _finish_invitation(m.bot, req_id, pending)
+
+        if result in ("ready", "force"):
+            if result == "ready":
+                rr = await m.answer(f"✅ Администратор готов — запускаю "
+                                    f"«{_visit_name(place.name)}»{svc}.")
+                _track_more(uid, "req", rr.message_id)
+                await _broadcast(m.bot, place.name, uid,
+                                 f"✅ Администратор готов — запускаю "
+                                 f"«{_visit_name(place.name)}»{svc}.", exclude={uid},
+                                 notify_admins=False)
+            else:
+                await _broadcast(m.bot, place.name, uid,
+                                 f"▶️ Запуск без подтверждения администратора "
+                                 f"— «{_visit_name(place.name)}»{svc}.", exclude={uid},
+                                 notify_admins=False)
 
     if result in ("ready", "force"):
-        if result == "ready":
-            rr = await m.answer(f"✅ Администратор готов — запускаю "
-                                f"«{_pname(place)}»{svc}.")
-            _track_more(uid, "req", rr.message_id)
-            await _broadcast(m.bot, place.name, uid,
-                             f"✅ Администратор готов — запускаю "
-                             f"«{_pname(place)}»{svc}.", exclude={uid},
-                             notify_admins=False)
-        else:
-            await _broadcast(m.bot, place.name, uid,
-                             f"▶️ Запуск без подтверждения администратора "
-                             f"— «{_pname(place)}»{svc}.", exclude={uid},
-                             notify_admins=False)
-        await _run_checkin(m, place, service, req_id)
-        return
+        return True, asyncio.create_task(finish_messages())
+    await finish_messages()
 
     try:
         store.set_request_state(req_id, "closed")
@@ -1246,52 +1810,66 @@ async def _request_admin_ready(m, place, service, admins) -> None:
         for msg in sent:
             _autodelete(msg, 120)
     elif result == "declined":
-        rr = await m.answer(f"Администраторы «{_pname(place)}» не могут принять "
+        rr = await m.answer(f"Администраторы «{_visit_name(place.name)}» не могут принять "
                             "запрос сейчас.", reply_markup=main_menu())
         _track_more(uid, "req", rr.message_id)
     else:
         rr = await m.answer(f"⏱ Не дождался готовности администратора "
-                            f"«{_pname(place)}» до 22:30 — запрос закрыт.",
+                            f"«{_visit_name(place.name)}» до 22:30 — запрос закрыт.",
                             reply_markup=main_menu())
         _track_more(uid, "req", rr.message_id)
         await _broadcast(m.bot, place.name, uid,
-                         f"⏱ Запрос в «{_pname(place)}»{svc} истёк "
+                         f"⏱ Запрос в «{_visit_name(place.name)}»{svc} истёк "
                          "без подтверждения.", exclude={uid},
                          notify_admins=False)
+    return False, None
+
+
+def _valid_invitation(c, req_id):
+    req = store.get_request(req_id)
+    pending = _pending_req.get(req_id)
+    aid = c.from_user.id
+    if (not req or req["state"] != "waiting" or not pending
+            or pending["result"] is not None or time.time() >= pending["deadline"]
+            or aid in pending["declined"] or aid not in store.admins_for(req["venue"])
+            or not c.message or c.message.chat.id != aid
+            or pending["messages"].get(aid) != c.message.message_id):
+        return None
+    return req, pending
 
 
 @router.callback_query(F.data.startswith("reqok:"))
 async def callback_req_ready(c: types.CallbackQuery):
     req_id = c.data.removeprefix("reqok:")
-    req = store.get_request(req_id)
-    pend = _pending_req.get(req_id)
-    if not req or not pend or c.from_user.id not in store.admins_for(
-            req["venue"]):
-        return await c.answer("Запрос устарел.", show_alert=True)
-    pend["result"] = "ready"
-    pend["event"].set()
+    active = _valid_invitation(c, req_id)
+    if not active:
+        return await c.answer("Запрос уже закрыт или устарел.", show_alert=True)
+    req, pending = active
     store.set_request_state(req_id, "ready")
-    await c.answer("Принято — запускаю запрос.")
-    await c.message.edit_text(c.message.text + "\n\n✅ Ты подтвердил готовность.")
+    pending["result"] = "ready"
+    pending["event"].set()
+    await c.answer("Готовность подтверждена.")
 
 
 @router.callback_query(F.data.startswith("reqno:"))
 async def callback_req_decline(c: types.CallbackQuery):
     req_id = c.data.removeprefix("reqno:")
-    req = store.get_request(req_id)
-    pend = _pending_req.get(req_id)
-    if not req or not pend or c.from_user.id not in store.admins_for(req["venue"]):
-        return await c.answer("Запрос устарел.", show_alert=True)
-    pend["declined"].add(c.from_user.id)
-    await c.answer("Отклонено.")
-    await c.message.edit_text(c.message.text + "\n\n✋ Ты отклонил.")
+    active = _valid_invitation(c, req_id)
+    if not active:
+        return await c.answer("Запрос уже закрыт или устарел.", show_alert=True)
+    req, pending = active
+    aid = c.from_user.id
+    pending["declined"].add(aid)
+    _save_invitation(req_id, pending)
+    remaining = set(pending["messages"]) & set(store.admins_for(req["venue"]))
+    if not pending.get("sending") and remaining <= pending["declined"]:
+        pending["result"] = "declined"
+        pending["event"].set()
+    await c.answer("Ответ принят.")
+    await _remove_invitation(c.bot, aid, c.message.message_id)
     await _broadcast(c.bot, req["venue"], req["owner"],
-                     f"✋ Администратор {await _display_name(c.bot, c.from_user.id)} "
-                     f"не может принять «{req['venue']}».",
-                     notify_admins=False)
-    if pend["declined"] >= set(store.admins_for(req["venue"])):
-        pend["result"] = "declined"
-        pend["event"].set()
+                     f"✋ Администратор {await _display_name(c.bot, aid)} "
+                     f"не может принять «{_visit_name(req['venue'])}».", notify_admins=False)
 
 
 @router.message(F.text == BTN_FORCE)
@@ -1299,7 +1877,7 @@ async def callback_req_decline(c: types.CallbackQuery):
 async def menu_force(m: types.Message):
     await _drop(m)
     for pend in _pending_req.values():
-        if pend["owner"] == m.from_user.id and pend["result"] is None:
+        if pend["owner"] == m.from_user.id and pend["result"] is None and time.time() < pend["deadline"]:
             pend["result"] = "force"
             pend["event"].set()
             return
@@ -1311,7 +1889,7 @@ async def callback_req_force(c: types.CallbackQuery):
         return await c.answer()
     req_id = c.data.removeprefix("reqgo:")
     pend = _pending_req.get(req_id)
-    if not pend or pend["owner"] != c.from_user.id:
+    if not pend or pend["result"] is not None or pend["owner"] != c.from_user.id or time.time() >= pend["deadline"]:
         return await c.answer("Запрос устарел.", show_alert=True)
     pend["result"] = "force"
     pend["event"].set()
@@ -1342,10 +1920,11 @@ async def callback_req_retry(c: types.CallbackQuery):
     await _admin_restart(c.message, req)
 
 
-async def _notify_request_sent(bot, venue: str, owner: int) -> None:
-    await _broadcast(
+async def _notify_request_sent(bot, venue: str, owner: int) -> list[types.Message]:
+    return await _broadcast(
         bot, venue, owner,
-        f"📲 Запрос в «{venue}» отправлен — подтверди его в приложении.")
+        f"📲 Запрос в «{venue}» отправлен — подтверди его в приложении.",
+        owner_text=f"📲 Запрос в «{_visit_name(venue)}» отправлен.")
 
 
 async def _remind_admin(bot, req_id: str) -> None:
@@ -1369,21 +1948,48 @@ async def _remind_admin(bot, req_id: str) -> None:
             pass
 
 
+def _cancel_active_visit():
+    global _visit_generation
+    _visit_generation += 1
+    device.cancel()
+    for pending in _pending_req.values():
+        if pending["result"] is None:
+            pending["result"] = "cancelled"
+            pending["event"].set()
+
+
+@android_job
 async def _run_checkin(m: types.Message, place, service: str | None = None,
-                       req_id: str | None = None):
-    if _checkin_lock.locked():
-        # A newer request supersedes the running visit: it aborts at
-        # the next wait point, cleans up and releases the lock.
-        device.cancel()
-        r = await m.answer("⏳ Прерываю текущий заезд — запускаю новый…",
-                           reply_markup=main_menu())
-        _track_more(m.chat.id, "req", r.message_id)
+                       req_id: str | None = None, *, admins=(), supersede=True):
+    global _active_visit
+    if _pending_req:
+        return await m.answer("Уже есть запрос на визит. Чтобы заменить его, нажми «Остановить визит».",
+                              reply_markup=main_menu())
+    generation = _visit_generation
+    if supersede:
+        for draft in _pending_venues.values():
+            waiting = draft.get("selection")
+            if waiting and not waiting.done():
+                waiting.set_result(None)
+        _cancel_active_visit()
+        generation = _visit_generation
+        if _active_visit:
+            r = await m.answer("⏳ Прерываю текущий заезд — запускаю новый…",
+                               reply_markup=main_menu())
+            _track_more(m.chat.id, "req", r.message_id)
     async with _checkin_lock:
-        await _checkin_locked(m, place, service, req_id)
+        if generation != _visit_generation:
+            return
+        _active_visit = True
+        device.begin_checkin()
+        try:
+            await _checkin_locked(m, place, service, req_id, admins)
+        finally:
+            _active_visit = False
 
 
 async def _checkin_locked(m: types.Message, place, service: str | None = None,
-                          req_id: str | None = None):
+                          req_id: str | None = None, admins=()):
     uid = m.chat.id
     # New run = new screen: sweep all tracked leftovers except the
     # keyboard anchor (deleting it would hide the reply keyboard).
@@ -1392,7 +1998,9 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
                               reply_markup=main_menu())
     _track(uid, "checkin", progress.message_id)
     loop = asyncio.get_running_loop()
+    visit_label = _visit_name(place.name)
     last_step = ["connect"]
+    request_sent_notices = None
 
     async def _set_progress(text: str) -> None:
         try:
@@ -1401,6 +2009,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
             pass
 
     def on_step(name: str) -> None:
+        nonlocal request_sent_notices
         last_step[0] = name
         if name.startswith("restart_app"):
             # Surface the app restart in chat, not only in the log.
@@ -1416,37 +2025,60 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
         else:
             label = name
         asyncio.run_coroutine_threadsafe(
-            _set_progress(f"{_pname(place)}: {label}…"), loop
+            _set_progress(f"{visit_label}: {label}…"), loop
         )
-        if name == "await_outcome":
-            asyncio.run_coroutine_threadsafe(
+        if name == "await_outcome" and request_sent_notices is None:
+            request_sent_notices = asyncio.run_coroutine_threadsafe(
                 _notify_request_sent(m.bot, place.name, uid), loop
             )
 
+    needs_cleanup = False
+    device_ready = False
+    approval_messages = None
+    notified_admins: set[int] = set()
+    retry_prepared = False
     try:
+        if service and place.service_types.get(service) == "plus" and not device.real_location:
+            raise DeviceError("Для автоматического визита «Плюс» выключите FakeGPS в настройках.")
         log.info("checkin: connecting to device")
-        await asyncio.wait_for(run_in_thread(device.connect), timeout=45)
-        log.info("checkin: connected, starting checkin flow")
-        await _set_progress(f"Spoofing to {place.name} ({place.lat}, {place.lon})…")
-        steps = await asyncio.wait_for(
-            run_in_thread(
-                device.checkin, place.name, place.lat, place.lon,
-                on_step=on_step, service=service, jitter=store.jitter_on(),
-            ),
-            timeout=300,
+        await asyncio.wait_for(run_in_thread(connect_device), timeout=120)
+        device_ready = True
+        device.ensure_checkin_active()
+        await _set_progress(f"Готовлю Android для «{_visit_name(place.name)}»…")
+        needs_cleanup = True
+        prepared = await run_in_thread(
+            device.prepare_checkin, place.name, place.lat, place.lon,
+            on_step=on_step, service=service, jitter=store.jitter_on(),
         )
+        device.ensure_checkin_active()
+        retry_prepared = req_id is not None and prepared[0] is not None
+        if prepared[0] is not None and admins:
+            req_id = secrets.token_hex(4)
+            last_step[0] = "admin_ready"
+            approved, approval_messages = await _request_admin_ready(
+                m, place, service, admins, req_id, notified_admins
+            )
+            if not approved:
+                await _drop(progress)
+                return
+            await run_in_thread(connect_device)
+            device.ensure_checkin_active()
+        steps = await run_in_thread(device.submit_checkin, prepared,
+                                    on_step=on_step, service=service)
+        needs_cleanup = False
         log.info("checkin: flow finished")
         sp = device.last_spoof
         if sp:
             geo = (f"📍 {sp[0]},{sp[1]} → {sp[2]:.6f},{sp[3]:.6f} "
                    f"(смещение {sp[4]:.0f} м)")
         else:
-            geo = f"📍 {place.lat},{place.lon}"
+            geo = "📍 Геолокация Android без FakeGPS"
         outcome = next(
             (s.name for s in reversed(steps) if s.name.startswith("outcome_")),
             "",
         )
         if outcome == "outcome_confirmed":
+            android_vm.pause_after_session("confirmed visit")
             final = f"✅ Визит подтверждён администратором.\n{geo}"
             state = "confirmed"
             if place.balance_track:
@@ -1458,14 +2090,17 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
                     m.bot, place.name, uid,
                     f"⏱ +{_fmt_min(mins)} за подтверждённый визит по "
                     f"«{place.name}». Баланс: {_fmt_min(nb)}.",
-                    exclude={uid})
+                    owner_text=f"⏱ +{_fmt_min(mins)} за подтверждённый визит по "
+                               f"«{_visit_name(place.name)}». Баланс: {_fmt_min(nb)}.",
+                    keep=True)
         elif outcome == "outcome_expired":
             final = ("⏱ Время ожидания истекло — администратор не успел "
                      f"подтвердить. Попробуй ещё раз.\n{geo}")
             state = "expired"
         else:
-            final = f"Request sent — waiting for admin confirmation.\n{geo}"
+            final = f"Запрос отправлен, но подтверждение не появилось за время ожидания.\n{geo}"
             state = "sent"
+        final += f"\nЗаведение: «{_visit_name(place.name)}»"
         await _set_progress(final)
         if req_id:
             store.set_request_state(req_id, state)
@@ -1479,36 +2114,69 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
                              f"{place.name}: {final.splitlines()[0]}",
                              exclude={uid},
                              reply_markup=_retry_kb(req_id, state))
+        if state == "confirmed" and request_sent_notices is not None:
+            try:
+                notices = await asyncio.wrap_future(request_sent_notices)
+                for notice in notices:
+                    try:
+                        await m.bot.delete_message(notice.chat.id, notice.message_id)
+                        store.pop_delete(notice.chat.id, notice.message_id)
+                        _unlist(notice.chat.id, "auto", notice.message_id)
+                    except Exception:
+                        log.warning("Could not remove the pre-confirmation visit notice")
+            except Exception:
+                log.exception("Could not collect the sent visit notices")
         if state == "expired" and req_id:
             asyncio.create_task(_remind_admin(m.bot, req_id))
     except CheckinCancelled:
         log.info("checkin: superseded by a newer request")
-        try:
-            await run_in_thread(device.stop_visit)
-        except Exception:
-            pass
-        await _set_progress("🚫 Заезд отменён новым запросом.")
-        r = await m.answer("🚫 Заезд отменён новым запросом.",
+        await _set_progress("🚫 Заезд отменён.")
+        r = await m.answer("🚫 Заезд отменён.",
                            reply_markup=main_menu())
         _track_more(uid, "req", r.message_id)
     except Exception as e:
         log.exception("checkin failed")
+        android_vm.pause_after_session("visit failed")
         sp = device.last_spoof
         geo = ""
         if sp:
             geo = (f"\n📍 {sp[0]},{sp[1]} → {sp[2]:.6f},{sp[3]:.6f} "
                    f"(смещение {sp[4]:.0f} м)")
-        await _set_progress(f"Failed at {last_step[0]}: {e}{geo}")
-        await m.answer(f"Failed at {last_step[0]}: {e}{geo}",
-                       reply_markup=main_menu())
+        stage = last_step[0]
+        labels = {
+            "connect": "подключение к Android",
+            "wake_and_unlock": "подготовка Android",
+            "set_location": "установка геопозиции",
+            "open_allsports": "открытие All Sports",
+            "new_checkin_tab": "открытие вкладки «Новый визит»",
+            "select_venue": "поиск заведения",
+            "verify_ready": "проверка экрана перед приглашением администратора",
+            "admin_ready": "связь с администраторами",
+            "select_service": "выбор услуги",
+        }
+        label = "повторное открытие All Sports" if stage.startswith("restart_app_") else labels.get(stage, stage)
+        detail = str(e).strip() or type(e).__name__
+        if retry_prepared or notified_admins:
+            header = "Не удалось завершить запрос на визит."
+        else:
+            header = "Не удалось подготовить визит. Приглашение администраторам не отправлено."
+        error_text = f"⚠️ {header}\nШаг: {label}.\nПричина: {detail[:1800]}{geo}"
+        await _set_progress(error_text)
+        await m.answer(error_text, reply_markup=main_menu())
         if req_id:
             store.set_request_state(req_id, "failed")
-            asyncio.create_task(_remind_admin(m.bot, req_id))
-        await _broadcast(m.bot, place.name, uid,
-                         f"⚠️ «{place.name}»: возникла ошибка — "
-                         "запрос можно повторить.", exclude={uid},
-                         reply_markup=_retry_kb(req_id, "failed"))
+        if notified_admins or retry_prepared:
+            if req_id:
+                asyncio.create_task(_remind_admin(m.bot, req_id))
+            other_admins = set(store.admins_for(place.name)) - notified_admins if not retry_prepared else set()
+            await _broadcast(m.bot, place.name, uid,
+                             f"⚠️ «{place.name}»: возникла ошибка — "
+                             "запрос можно повторить.", exclude={uid} | other_admins,
+                             reply_markup=_retry_kb(req_id, "failed"))
         try:
+            # Diagnostic screenshots must not turn a failed visit into a new wakeup.
+            if not device_ready or not await run_in_thread(device._connected):
+                return
             shot = await run_in_thread(device.screenshot)
             ph = await m.answer_photo(
                 BufferedInputFile(shot, filename="screen.png"),
@@ -1516,12 +2184,277 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
             _track(uid, "checkin", progress.message_id, ph.message_id)
         except Exception:
             _track(uid, "checkin", progress.message_id)
-        # Drop the spoof, close the app and lock the screen — the failed
-        # run used to leave all three on.
+    finally:
+        if needs_cleanup:
+            try:
+                await run_in_thread(connect_device)
+                await run_in_thread(device.cleanup)
+            except Exception:
+                log.exception("Visit cleanup failed")
+        if approval_messages is not None:
+            try:
+                await approval_messages
+            except Exception:
+                log.exception("Could not update Telegram after approval")
+
+
+_SCHEDULE_GRACE = 15 * 60
+
+
+def _schedule_time(text, now=None):
+    now = now or datetime.now(_TZ3)
+    words = text.strip().split()
+    if len(words) == 1:
+        clock = datetime.strptime(words[0], "%H:%M")
+        return now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+    if len(words) == 2:
+        date, clock = words
+        if date.count(".") == 1:
+            date += f".{now.year}"
+        return datetime.strptime(f"{date} {clock}", "%d.%m.%Y %H:%M").replace(tzinfo=_TZ3)
+    raise ValueError("Invalid date and time")
+
+
+def _scheduled_title(job, *, compact=False):
+    due = datetime.fromtimestamp(job["due"], _TZ3).strftime("%d.%m %H:%M")
+    place = store.get(job["venue"]) if compact else None
+    venue = _pname(place) if place else _visit_name(job["venue"])
+    return f"{due} · {venue}" + (f" · {job['service']}" if job["service"] else "")
+
+
+@router.message(F.text == BTN_SCHEDULE)
+@router.message(Command("schedule"))
+@owner_only
+async def menu_schedule(m: types.Message):
+    uid = m.from_user.id
+    _schedule_drafts.pop(uid, None)
+    _pending_svc.pop(uid, None)
+    places = store.list()
+    jobs = store.scheduled_visits(owner=uid)
+    token = secrets.token_hex(5)
+    _schedule_places[uid] = {"token": token, "names": [p.name for p in places]}
+    buttons = [
+        [InlineKeyboardButton(text=f"Отменить · {_scheduled_title(job, compact=True)}"[:64],
+                              callback_data=f"schcancel:{job['id']}")]
+        for job in jobs
+    ]
+    buttons.extend([InlineKeyboardButton(text=_pname(place),
+                                        callback_data=f"schplace:{token}:{i}")]
+                   for i, place in enumerate(places[:70]))
+    text = "Выбери объект для нового визита." if places else "Сначала добавь объект."
+    if jobs:
+        text += "\nПланы по времени Минска можно отменить кнопкой ниже."
+        for job in jobs:
+            line = f"\n• {_scheduled_title(job)}"
+            if len(text) + len(line) > 4000:
+                break
+            text += line
+    await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else main_menu())
+
+
+@router.callback_query(F.data.startswith("schplace:"))
+async def callback_schedule_place(c: types.CallbackQuery):
+    uid = c.from_user.id
+    if uid not in config.allowed_users or not isinstance(c.message, types.Message):
+        return await c.answer()
+    draft = _schedule_places.get(uid)
+    try:
+        index = _draft_index(c.data.removeprefix("schplace:"), draft["token"], len(draft["names"]))
+        place = store.get(draft["names"][index])
+    except (TypeError, ValueError, KeyError):
+        return await c.answer("Список устарел — открой «Запланировать визит» заново.", show_alert=True)
+    if not place:
+        return await c.answer("Объект не найден.", show_alert=True)
+    _schedule_places.pop(uid)
+    await c.answer()
+    await offer_services(c.message, uid, place, scheduled=True)
+
+
+def _schedule_picker(draft):
+    now = datetime.now(_TZ3)
+    today = now.date()
+    day = draft["day"]
+    token = draft["token"]
+
+    def button(text, action):
+        return InlineKeyboardButton(text=text, callback_data=f"schpick:{token}:{action}")
+
+    dates = [today + timedelta(days=i) for i in range(3)]
+    date_row = [button(("✅ " if day == date else "") + label, "d" + date.isoformat())
+                for label, date in zip(("Сегодня", "Завтра", "Послезавтра"), dates)]
+    rows = []
+    hour = draft.get("hour")
+    if hour is not None:
+        rows.append([button(f"{hour:02}:{minute:02}", f"c{hour:02}{minute:02}")
+                     for minute in (0, 15, 30, 45)])
+        rows.append([button("← Другой час", "hours"), button("← К выбору времени", "quick")])
+    elif draft.get("hours"):
+        for base in range(0, 24, 6):
+            rows.append([button(f"{hour:02}", f"h{hour}") for hour in range(base, base + 6)])
+        rows.append([button("← К выбору времени", "quick")])
+    else:
+        rows.append([button("🕒 Выбрать час", "hours")])
+        if day == today:
+            rows.append([button(f"+{minutes} мин", f"r{minutes}") for minutes in (15, 30, 60)])
+        rows.append(date_row)
+        clocks = list(dict.fromkeys(
+            datetime.fromtimestamp(due, _TZ3).strftime("%H:%M")
+            for due in draft["recent"]
+        ))
+        if len(clocks) == 1:
+            rows.append([button(f"Как в прошлый раз · {clocks[0]}", "c" + clocks[0].replace(":", ""))])
+        elif len(clocks) == 2:
+            rows.append([
+                button(f"{label} · {clock}", "c" + clock.replace(":", ""))
+                for label, clock in zip(("Прошлый", "Позапрошлый"), clocks)
+            ])
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data=f"schdraftcancel:{token}")])
+    service = f" · {draft['service']}" if draft["service"] else ""
+    text = (f"«{_visit_name(draft['venue'])}»{service}\n"
+            f"Выбери время на {day.strftime('%d.%m')} (Минск).\n"
+            "Можно написать 18:25 или 24.12 18:25.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _offer_schedule_time(m, uid, venue, service):
+    draft = _schedule_drafts[uid] = {
+        "token": secrets.token_hex(5), "venue": venue, "service": service,
+        "day": datetime.now(_TZ3).date(), "awaiting_time": True,
+        "recent": store.recent_visit_times(uid, venue, service),
+    }
+    text, keyboard = _schedule_picker(draft)
+    await m.answer(text, reply_markup=keyboard)
+
+
+def _schedule_time_error(draft, due):
+    if due.timestamp() <= time.time():
+        return "Это время уже прошло. Выбери другое время или день."
+    if store.admins_for(draft["venue"]) and (due.hour, due.minute) >= (22, 30):
+        return "Для объекта с администраторами выбери время раньше 22:30 по Минску."
+    return None
+
+
+def _schedule_preview(draft, due):
+    draft["day"] = due.date()
+    draft["due"] = due.timestamp()
+    draft["awaiting_time"] = False
+    draft["token"] = secrets.token_hex(5)
+    token = draft["token"]
+    return (
+        f"Запланировать на {_scheduled_title(draft)} (Минск)?",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Подтвердить", callback_data=f"schsave:{token}"),
+            InlineKeyboardButton(text="Другое время", callback_data=f"schtime:{token}"),
+            InlineKeyboardButton(text="Отмена", callback_data=f"schdraftcancel:{token}"),
+        ]]),
+    )
+
+
+@router.callback_query(F.data.startswith("schpick:"))
+async def callback_schedule_picker(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _schedule_drafts.get(uid)
+    if uid not in config.allowed_users or not draft:
+        return await c.answer("Выбор устарел.")
+    _, token, action = c.data.split(":", 2)
+    if token != draft["token"] or not draft["awaiting_time"]:
+        return await c.answer("Выбор устарел.")
+    now = datetime.now(_TZ3)
+    if action.startswith("c") or action in {"r15", "r30", "r60"}:
         try:
-            await run_in_thread(device.cleanup)
-        except Exception:
-            pass
+            if action.startswith("c"):
+                clock = datetime.strptime(action[1:], "%H%M").time()
+                due = datetime.combine(draft["day"], clock, tzinfo=_TZ3)
+            else:
+                if draft["day"] != now.date():
+                    return await c.answer("Быстрые интервалы доступны только на сегодня.", show_alert=True)
+                due = now.replace(second=0, microsecond=0) + timedelta(minutes=int(action[1:]))
+        except ValueError:
+            return await c.answer("Неверное время.", show_alert=True)
+        error = _schedule_time_error(draft, due)
+        if error:
+            return await c.answer(error, show_alert=True)
+        text, keyboard = _schedule_preview(draft, due)
+    else:
+        if action.startswith("d"):
+            dates = [now.date() + timedelta(days=i) for i in range(3)]
+            day = next((date for date in dates if action == "d" + date.isoformat()), None)
+            if day is None:
+                return await c.answer("Этот день больше недоступен.", show_alert=True)
+            if day == draft["day"]:
+                return await c.answer()
+            draft["day"] = day
+            draft["hour"] = None
+        elif action == "hours":
+            draft.update(hours=True, hour=None)
+        elif action == "quick":
+            draft.update(hours=False, hour=None)
+        elif action.startswith("h") and action[1:].isdigit() and 0 <= int(action[1:]) < 24:
+            draft["hour"] = int(action[1:])
+        else:
+            return await c.answer("Выбор устарел.")
+        text, keyboard = _schedule_picker(draft)
+    await c.answer()
+    await c.message.edit_text(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith("schtime:"))
+async def callback_schedule_time(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _schedule_drafts.get(uid)
+    if uid not in config.allowed_users or not draft or c.data != f"schtime:{draft['token']}":
+        return await c.answer("Выбор устарел.")
+    draft.update(token=secrets.token_hex(5), awaiting_time=True, hours=False, hour=None)
+    draft.pop("due", None)
+    if draft["day"] < datetime.now(_TZ3).date():
+        draft["day"] = datetime.now(_TZ3).date()
+    text, keyboard = _schedule_picker(draft)
+    await c.answer()
+    await c.message.edit_text(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith("schdraftcancel:"))
+async def callback_schedule_draft_cancel(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _schedule_drafts.get(uid)
+    if uid not in config.allowed_users or not draft or c.data != f"schdraftcancel:{draft['token']}":
+        return await c.answer("Выбор устарел.")
+    _schedule_drafts.pop(uid)
+    await c.answer("Отменено.")
+    await _drop(c.message)
+
+
+@router.callback_query(F.data.startswith("schsave:"))
+async def callback_schedule_save(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _schedule_drafts.get(uid)
+    if uid not in config.allowed_users or not draft or c.data != f"schsave:{draft['token']}" or "due" not in draft:
+        return await c.answer("Выбор устарел.")
+    error = _schedule_time_error(draft, datetime.fromtimestamp(draft["due"], _TZ3))
+    if error:
+        return await c.answer(error, show_alert=True)
+    job = {"id": secrets.token_hex(6), **draft}
+    store.add_scheduled_visit(job["id"], uid, job["venue"], job["service"], job["due"])
+    _schedule_drafts.pop(uid)
+    await c.answer("Визит запланирован.")
+    await c.message.edit_text(
+        f"🗓 Запланировано · {_scheduled_title(job)} (Минск).\n"
+        "В это время бот начнёт подготовку и, если у объекта есть администраторы, спросит их готовность.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Отменить визит", callback_data=f"schcancel:{job['id']}"),
+        ]]),
+    )
+
+
+@router.callback_query(F.data.startswith("schcancel:"))
+async def callback_schedule_cancel(c: types.CallbackQuery):
+    uid = c.from_user.id
+    if uid not in config.allowed_users:
+        return await c.answer()
+    if not store.change_schedule_state(c.data.removeprefix("schcancel:"), uid, "pending", "cancelled"):
+        return await c.answer("Визит уже отменён или запущен.", show_alert=True)
+    await c.answer("Запланированный визит отменён.")
+    await c.message.answer("Запланированный визит отменён. Остальные планы — в «Запланировать визит».")
 
 
 @router.message(F.text == BTN_CHECKIN)
@@ -1534,6 +2467,7 @@ async def menu_checkin(m: types.Message):
             "Объектов пока нет. Нажми «Добавить объект».",
             reply_markup=main_menu(),
         )
+    warm_android()
     await m.answer("Выбери объект:", reply_markup=keyboard)
 
 
@@ -1564,7 +2498,7 @@ async def menu_places(m: types.Message):
 @owner_only
 async def menu_add_place(m: types.Message):
     await _drop(m)
-    _awaiting_place_name.add(m.from_user.id)
+    _start_venue_draft(m.from_user.id)
     await m.answer(
         "Напиши название заведения — найду его на карте и предложу варианты.\n"
         "Можно ссылкой «Поделиться» из Яндекс/Google Карт "
@@ -1604,32 +2538,43 @@ async def cmd_update(m: types.Message, uid: int | None = None):
 
 @router.message(Command("stop"))
 @owner_only
+@android_job
 async def cmd_stop(m: types.Message):
     await _drop(m)
-    for pend in _pending_req.values():
-        if pend["owner"] == m.from_user.id and pend["result"] is None:
-            pend["result"] = "cancelled"
-            pend["event"].set()
-    store.close_open_requests()  # the chip must leave the keyboard at once;
-    # the waiting coroutine still broadcasts the ⛔ cancellation to admins
-    device.cancel()  # abort a check-in running under the lock as well
-    try:
-        await run_in_thread(device.connect)
-        await run_in_thread(device.stop_visit)
-        rr = await m.answer("Визит остановлен: геопозиция снята, Allsports закрыт",
-                            reply_markup=main_menu())
-        _track_more(m.from_user.id, "req", rr.message_id)
-    except DeviceError as e:
-        await m.answer(f"Failed: {e}")
+    _cancel_active_visit()
+    store.close_open_requests()
+    stopped_search = False
+    for draft in _pending_venues.values():
+        waiting = draft.get("selection")
+        if waiting and not waiting.done():
+            waiting.set_result(None)
+            stopped_search = True
+    if stopped_search and not _active_visit:
+        await m.answer("Поиск остановлен. Закрываю All Sports.", reply_markup=main_menu())
+        return
+    if _active_visit:
+        await m.answer("Останавливаю визит и закрываю All Sports.",
+                       reply_markup=main_menu())
+        return
+    async with _checkin_lock:
+        try:
+            await run_in_thread(connect_device)
+            await run_in_thread(device.stop_visit)
+            rr = await m.answer("Визит остановлен: геопозиция снята, Allsports закрыт",
+                                reply_markup=main_menu())
+            _track_more(m.from_user.id, "req", rr.message_id)
+        except DeviceError as e:
+            await m.answer(f"Failed: {e}")
 
 
 @router.message(Command("shot"))
 @owner_only
+@android_session
 async def cmd_shot(m: types.Message):
     await _drop(m)
     await _untrack(m.bot, m.from_user.id, "shot")
     try:
-        await run_in_thread(device.connect)
+        await run_in_thread(connect_device)
         png = await run_in_thread(device.screenshot)
         r = await m.answer_photo(BufferedInputFile(png, filename="screen.png"))
         _track(m.from_user.id, "shot", r.message_id)
@@ -1639,12 +2584,13 @@ async def cmd_shot(m: types.Message):
 
 @router.message(Command("dump"))
 @owner_only
+@android_session
 async def cmd_dump(m: types.Message, uid: int | None = None):
     uid = uid or m.from_user.id
     await _drop(m)
     await _untrack(m.bot, uid, "dump")
     try:
-        await run_in_thread(device.connect)
+        await run_in_thread(connect_device)
         xml = await run_in_thread(device.dump_ui)
         r = await m.answer_document(
             BufferedInputFile(xml.encode(), filename="hierarchy.xml"),
@@ -1658,6 +2604,7 @@ async def cmd_dump(m: types.Message, uid: int | None = None):
 
 @router.message(Command("status"))
 @owner_only
+@android_session
 async def cmd_status(m: types.Message, uid: int | None = None):
     uid = uid or m.from_user.id
     await _drop(m)
@@ -1665,13 +2612,17 @@ async def cmd_status(m: types.Message, uid: int | None = None):
     req = store.current_request()
     if req:
         svc = f" · {req['service']}" if req["service"] else ""
-        req_line = f"Текущий запрос: «{req['venue']}»{svc} — {req['state']}"
+        req_line = f"Текущий запрос: «{_visit_name(req['venue'])}»{svc} — {req['state']}"
     else:
         req_line = "Активных запросов нет."
     try:
-        await run_in_thread(device.connect)
+        await run_in_thread(connect_device)
         app = await run_in_thread(device.current_app)
-        r = await m.answer(f"Device OK\nForeground: {app}\n{req_line}",
+        allsports = await run_in_thread(device.package_installed, config.allsports_pkg)
+        fakegps = await run_in_thread(device.package_installed, config.fakegps_pkg)
+        r = await m.answer(f"Device OK: {config.device_serial}\nForeground: {app}\n"
+                           f"All Sports: {'OK' if allsports else 'missing'} · "
+                           f"FakeGPS: {'OK' if fakegps else 'missing'}\n{req_line}",
                            reply_markup=main_menu())
     except DeviceError as e:
         r = await m.answer(f"Device unreachable: {e}\n{req_line}",
@@ -1697,12 +2648,76 @@ async def menu_stop(m: types.Message):
     await cmd_stop(m)
 
 
+def _android_panel(state, busy):
+    labels = {
+        "running": "работает",
+        "paused": "на паузе",
+        "suspended": "на паузе",
+        "stopped": "выключен",
+        "disabled": "управление не настроено",
+    }
+    text = "Android · v105\nСостояние: " + labels.get(state, state)
+    if busy:
+        text += "\nБот выполняет операцию с Android."
+    buttons = []
+    if not busy and state == "running":
+        buttons.append(InlineKeyboardButton(text="Пауза", callback_data="android:pause"))
+    if not busy and state in {"paused", "suspended", "stopped"}:
+        buttons.append(InlineKeyboardButton(text="Запустить", callback_data="android:start"))
+    buttons.append(InlineKeyboardButton(text="Обновить", callback_data="android:refresh"))
+    return text, InlineKeyboardMarkup(inline_keyboard=[buttons])
+
+
+async def _android_view():
+    try:
+        return _android_panel(*await run_in_thread(android_vm.status))
+    except Exception:
+        log.exception("Could not read Android VM status")
+        return _android_panel("Proxmox недоступен", False)
+
+
+@router.message(F.text == BTN_ANDROID)
+@router.message(Command("android"))
+@owner_only
+async def menu_android(m: types.Message):
+    await _drop(m)
+    uid = m.from_user.id
+    await _untrack(m.bot, uid, "android")
+    text, keyboard = await _android_view()
+    r = await m.answer(text, reply_markup=keyboard)
+    _track(uid, "android", r.message_id)
+
+
+@router.callback_query(F.data.in_({"android:start", "android:pause", "android:refresh"}))
+async def callback_android(c: types.CallbackQuery):
+    if c.from_user.id not in config.allowed_users or not isinstance(c.message, types.Message):
+        return await c.answer()
+    await c.answer()
+    action = c.data.split(":", 1)[1]
+    result = ""
+    if action != "refresh":
+        try:
+            result = await run_in_thread(android_vm.manual_action, action)
+        except Exception:
+            log.exception("Android VM action failed")
+            result = "Proxmox не выполнил команду."
+    text, keyboard = await _android_view()
+    if result:
+        text += "\n" + result
+    if text != c.message.text or keyboard != c.message.reply_markup:
+        await c.message.edit_text(text, reply_markup=keyboard)
+
+
 def _settings_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
+    rows = [[InlineKeyboardButton(
+        text="📍 FakeGPS: " + ("выкл · геолокация Android" if device.real_location else "вкл · точка заведения"),
+        callback_data="setfakegps")]]
+    if not device.real_location:
+        rows.append([InlineKeyboardButton(
             text="Смещение координат: "
-                 + ("вкл (10-30 м)" if store.jitter_on() else "выкл (точная точка)"),
-            callback_data="setjitter")],
+                 + ("вкл (10–30 м)" if store.jitter_on() else "выкл (точная точка)"),
+            callback_data="setjitter")])
+    return InlineKeyboardMarkup(inline_keyboard=rows + [
         [InlineKeyboardButton(
             text="✏️ Мой псевдоним",
             callback_data="setname")],
@@ -1724,10 +2739,45 @@ async def menu_settings(m: types.Message):
     _track(m.from_user.id, "settings", r.message_id)
 
 
+@router.callback_query(F.data == "setfakegps")
+async def callback_fakegps(c: types.CallbackQuery):
+    if c.from_user.id not in config.allowed_users:
+        return await c.answer()
+    if _checkin_lock.locked() or _pending_req:
+        return await c.answer("Дождитесь завершения работы с Android.", show_alert=True)
+    async with _checkin_lock:
+        real = not device.real_location
+        store.set_setting("fakegps", "0" if real else "1")
+        device.real_location = real
+        await c.answer("FakeGPS выключен" if real else "FakeGPS включён")
+        await c.message.edit_text("Настройки:", reply_markup=_settings_kb())
+        if not real:
+            return
+        with android_vm.session():
+            try:
+                await run_in_thread(connect_device)
+                await run_in_thread(device.stop_fakegps)
+                await run_in_thread(device.verify_real_location)
+                text = "Android сообщает свежую позицию без имитации. Проверю её снова при визите."
+            except DeviceError as exc:
+                log.warning("Location check failed: %s", type(exc).__name__)
+                text = ("FakeGPS выключен в боте. Позиция Android без имитации пока не подтверждена. "
+                        "Без свежей позиции визит не запустится.")
+            except Exception:
+                log.exception("Location source unavailable")
+                text = ("FakeGPS выключен в боте. Не удалось проверить Android. "
+                        "При следующем подключении бот повторит проверку перед визитом.")
+            finally:
+                android_vm.pause_after_session("location mode check")
+        await c.message.answer(text)
+
+
 @router.callback_query(F.data == "setjitter")
 async def callback_set_jitter(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
+    if device.real_location:
+        return await c.answer("Смещение доступно только с FakeGPS.", show_alert=True)
     on = store.jitter_on()
     store.set_setting("jitter", "0" if on else "1")
     await c.message.edit_text("Настройки:", reply_markup=_settings_kb())
@@ -1769,7 +2819,7 @@ async def menu_current_req(m: types.Message):
     else:
         svc = f" · {req['service']}" if req["service"] else ""
         r = await m.answer(
-            f"Текущий запрос: «{req['venue']}»{svc} — {req['state']}",
+            f"Текущий запрос: «{_visit_name(req['venue'])}»{svc} — {req['state']}",
             reply_markup=main_menu())
     _track_more(m.from_user.id, "req", r.message_id)
 
@@ -1793,14 +2843,17 @@ async def callback_geo_pick(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
     try:
-        lat, lon, disp = _pending_geo[c.from_user.id][int(c.data.removeprefix("geo:"))]
+        token, query, results = _pending_geo[c.from_user.id]
+        idx = _draft_index(c.data.removeprefix("geo:"), token, len(results))
+        lat, lon, disp = results[idx]
     except (KeyError, IndexError, ValueError):
         return await c.answer("Список устарел — нажми «Добавить объект» заново.",
                               show_alert=True)
+    _pending_geo.pop(c.from_user.id)
     _awaiting_place_name.discard(c.from_user.id)
     await c.answer(disp.split(",")[0])
     await _drop(c.message)
-    await discover_venues(c.message, c.from_user.id, "", lat, lon)
+    await discover_venues(c.message, c.from_user.id, query, lat, lon)
 
 
 @router.message(F.text == BTN_ADM_RESTART)
@@ -1842,12 +2895,75 @@ async def _admin_restart(m: types.Message, req: dict) -> None:
     await _broadcast(m.bot, place.name, req["owner"],
                      f"🔁 Администратор {await _display_name(m.bot, m.chat.id)} "
                      f"просит повторить "
-                     f"«{_pname(place)}» — запускаю.",
+                     f"«{_visit_name(place.name)}» — запускаю.",
                      notify_admins=False)
     store.set_request_state(req["id"], "ready")
     await _untrack(m.bot, m.chat.id, "admreq")
     await _run_checkin(_OwnerChan(m.bot, req["owner"]), place,
                        req["service"] or None, req["id"])
+
+
+_restored_invitations = set()
+
+
+async def _resume_invitation(bot, req, pending):
+    req_id, uid = req["id"], req["owner"]
+    try:
+        result = await _wait_invitation(pending)
+        _pending_req.pop(req_id, None)
+        if result in ("ready", "force"):
+            store.set_request_state(req_id, "ready")
+        else:
+            store.set_request_state(req_id, "closed")
+        await _finish_invitation(bot, req_id, pending)
+        if result in ("ready", "force"):
+            place = store.get(req["venue"])
+            if not place or uid not in config.allowed_users or _checkin_lock.locked() or _pending_req:
+                await _schedule_notice(bot, uid, "Запрос закрыт: объект недоступен или Android занят.")
+                store.set_request_state(req_id, "closed")
+                return
+            await _run_checkin(_OwnerChan(bot, uid), place, req["service"] or None,
+                               req_id, supersede=False)
+        else:
+            label = {"timeout": "Срок ожидания истёк в 22:30", "declined": "Администраторы отказались",
+                     "cancelled": "Запрос отменён"}.get(result, "Запрос закрыт")
+            await _schedule_notice(bot, uid, f"«{_visit_name(req['venue'])}» · {label}.")
+    except Exception:
+        log.exception("Could not finish a restored invitation")
+    finally:
+        _pending_req.pop(req_id, None)
+
+
+async def restore_invitations(bot):
+    for key in store.settings_keys("invitation:"):
+        req_id = key.split(":", 1)[1]
+        req = store.get_request(req_id)
+        data = json.loads(store.get_setting(key))
+        if not req:
+            continue
+        pending = _make_invitation(req["owner"], data["deadline"])
+        pending["messages"] = {int(k): v for k, v in data["messages"].items()}
+        pending["declined"] = set(data["declined"])
+        pending["owner_mid"] = data["owner_mid"]
+        if req["state"] != "waiting" or not pending["messages"]:
+            await _finish_invitation(bot, req_id, pending)
+            if req["state"] == "waiting":
+                store.set_request_state(req_id, "closed")
+            continue
+        for aid, mid in pending["messages"].items():
+            _unlist(aid, "auto", mid)
+            store.pop_delete(aid, mid)
+        if pending["owner_mid"]:
+            _unlist(req["owner"], "req", pending["owner_mid"])
+        if set(pending["messages"]) <= pending["declined"]:
+            pending["result"] = "declined"
+        _pending_req[req_id] = pending
+        task = asyncio.create_task(_resume_invitation(bot, req, pending))
+        _restored_invitations.add(task)
+        task.add_done_callback(_restored_invitations.discard)
+    store.db.execute("UPDATE requests SET state='closed' WHERE state='waiting' AND "
+                     "id NOT IN (SELECT substr(key,12) FROM settings WHERE key LIKE 'invitation:%')")
+    store.db.commit()
 
 
 class _OwnerChan:
@@ -1865,18 +2981,128 @@ class _OwnerChan:
     async def answer_photo(self, photo, **kw):
         return await self.bot.send_photo(self.chat.id, photo, **kw)
 
+async def _schedule_notice(bot, uid, text):
+    try:
+        await bot.send_message(uid, text)
+    except Exception:
+        log.exception("Could not send schedule notification")
+
+
+async def _dispatch_scheduled_visit(bot, job):
+    job_id, uid = job["id"], job["owner"]
+    place = store.get(job["venue"])
+    service = job["service"]
+    admins = store.admins_for(job["venue"])
+    error = None
+    if uid not in config.allowed_users:
+        store.change_schedule_state(job_id, uid, "pending", "cancelled")
+        return
+    if time.time() - job["due"] > _SCHEDULE_GRACE:
+        error = "время запуска прошло больше 15 минут назад"
+    elif not place:
+        error = "объект удалён"
+    elif service and place.service_types.get(service) == "plus" and not device.real_location:
+        error = "для запланированного визита «Плюс» требуется геолокация Android без FakeGPS"
+    elif service and service not in place.services:
+        error = "услуга больше не доступна для обычного визита"
+    elif not service and place.services:
+        error = "у объекта появились услуги — выбери одну и запланируй заново"
+    elif admins and _secs_until_close() <= 0:
+        error = "время ожидания администратора закончилось в 22:30"
+    if error:
+        if store.change_schedule_state(job_id, uid, "pending", "missed"):
+            await _schedule_notice(bot, uid, f"⏱ {_scheduled_title(job)} — визит не запущен: {error}.")
+        return
+    if not store.change_schedule_state(job_id, uid, "pending", "running"):
+        return
+    try:
+        await _run_checkin(_OwnerChan(bot, uid), place, service, admins=admins, supersede=False)
+    except asyncio.CancelledError:
+        # Keep 'running' on disk. A restart reports interruption, rather than replaying a visit.
+        raise
+    except Exception:
+        store.change_schedule_state(job_id, uid, "running", "failed")
+        log.exception("Scheduled visit failed: %s", job_id)
+        await _schedule_notice(bot, uid, f"Не удалось выполнить запланированный визит: {_scheduled_title(job)}.")
+    else:
+        store.change_schedule_state(job_id, uid, "running", "finished")
+
+
+async def _scheduled_visit_loop(bot):
+    for job in store.scheduled_visits(state="running", limit=100):
+        if store.change_schedule_state(job["id"], job["owner"], "running", "interrupted"):
+            if job["owner"] in config.allowed_users:
+                await _schedule_notice(bot, job["owner"],
+                    f"Визит «{_scheduled_title(job)}» прервался при перезапуске бота. "
+                    "Проверь результат в All Sports перед повторным запуском.")
+    while True:
+        try:
+            if not _checkin_lock.locked() and not _pending_req:
+                jobs = store.scheduled_visits(due_by=time.time(), limit=1)
+                if jobs:
+                    await _dispatch_scheduled_visit(bot, jobs[0])
+                    continue
+        except Exception:
+            log.exception("Schedule worker failed")
+        await asyncio.sleep(5)
+
+
+_schedule_worker = None
+
+
+async def start_scheduled_visits(bot):
+    global _schedule_worker
+    _schedule_worker = asyncio.create_task(_scheduled_visit_loop(bot))
+
+
+async def stop_scheduled_visits():
+    if _schedule_worker is None:
+        return
+    _schedule_worker.cancel()
+    try:
+        await _schedule_worker
+    except asyncio.CancelledError:
+        pass
+
+
 @router.message(F.text)
 async def free_text(m: types.Message):
     uid = m.from_user.id
+    plan = _schedule_drafts.get(uid)
+    if uid in config.allowed_users and plan and plan.get("awaiting_time"):
+        try:
+            due = _schedule_time(m.text, datetime.combine(
+                plan["day"], datetime.min.time(), tzinfo=_TZ3,
+            )) if len(m.text.split()) == 1 else _schedule_time(m.text)
+        except ValueError:
+            return await m.answer("Укажи время: 18:30 или 24.12 18:30.")
+        error = _schedule_time_error(plan, due)
+        if error:
+            return await m.answer(error)
+        text, keyboard = _schedule_preview(plan, due)
+        return await m.answer(text, reply_markup=keyboard)
+    draft = _balance_comment_drafts.get(uid)
+    if uid in config.allowed_users and draft and not draft["text"]:
+        comment = m.text.strip()
+        if not comment or len(comment) > 500:
+            return await m.answer("Введи комментарий длиной до 500 символов.")
+        draft["text"] = comment
+        return await m.answer("Комментарий к балансу:\n\n" + comment,
+                              reply_markup=_balance_note_keyboard(draft, True))
     if uid in _awaiting_balance and m.from_user.id in config.allowed_users:
         venue, op = _awaiting_balance.pop(uid)
-        minutes = _parse_hours(m.text)
+        amount, _, comment = m.text.partition("|")
+        comment = comment.strip()
+        minutes = _parse_hours(amount)
         if minutes is None or (minutes <= 0 and op != "set"):
             _awaiting_balance[uid] = (venue, op)
             return await m.answer(
-                "Нужно число в часах — например, 1.5. "
-                "Можно и в минутах с суффиксом: 45 мин.")
-        text = await _apply_balance(m.bot, uid, venue, op, minutes)
+                "Укажи сумму: 1.5 или 45 мин. "
+                "С комментарием: 1.5 | За групповое занятие.")
+        if len(comment) > 500:
+            _awaiting_balance[uid] = (venue, op)
+            return await m.answer("Комментарий длиннее 500 символов. Пришли сумму и комментарий покороче.")
+        text = await _apply_balance(m.bot, uid, venue, op, minutes, comment)
         return await m.answer(text, reply_markup=main_menu())
     if uid in _awaiting_alias and m.from_user.id in config.allowed_users:
         venue = _awaiting_alias.pop(uid)
@@ -1898,12 +3124,13 @@ async def free_text(m: types.Message):
             reply_markup=main_menu())
     if uid not in _awaiting_place_name or m.from_user.id not in config.allowed_users:
         return
+    _pending_geo.pop(uid, None)
     query = m.text.strip()
     parts = query.replace(",", " ").split()
     try:
         lat, lon = float(parts[-2]), float(parts[-1])
         _awaiting_place_name.discard(uid)
-        return await discover_venues(m, uid, "", lat, lon)
+        return await discover_venues(m, uid, " ".join(parts[:-2]), lat, lon)
     except (ValueError, IndexError):
         pass
     if "http" in query:
@@ -1931,9 +3158,10 @@ async def free_text(m: types.Message):
             "Попробуй другое название, пришли ссылку «Поделиться» "
             "из Яндекс/Google Карт или координаты текстом."
         )
-    _pending_geo[uid] = found
+    token = secrets.token_hex(4)
+    _pending_geo[uid] = (token, query, found)
     buttons = [
-        [InlineKeyboardButton(text=disp[:64], callback_data=f"geo:{i}")]
+        [InlineKeyboardButton(text=disp[:64], callback_data=f"geo:{token}:{i}")]
         for i, (_lat, _lon, disp) in enumerate(found)
     ]
     await wait.edit_text(

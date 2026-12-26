@@ -10,7 +10,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from .config import config
 from .handlers import (
     router, main_menu, _track, _untrack_all, start_deleter,
-    store, wrap_sends,
+    store, wrap_sends, start_scheduled_visits, stop_scheduled_visits, restore_invitations,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -35,9 +35,7 @@ async def on_startup(bot: Bot):
 async def greet_users(bot: Bot):
     """Restore the reply keyboard after every (re)start and clean up
     the previous boot's transient messages."""
-    # In-memory pending state is lost on restart — close requests that
-    # were still 'waiting' so they can't be restarted by stale buttons.
-    store.close_open_requests()
+    await restore_invitations(bot)
     for aid in store.all_admin_ids():
         try:
             # Sweep all transient kinds except the keyboard anchor.
@@ -46,11 +44,11 @@ async def greet_users(bot: Bot):
             pass
     for uid in config.allowed_users:
         try:
-            await _untrack_all(bot, uid)
             r = await bot.send_message(
                 uid, "Бот запущен и готов к работе.",
                 reply_markup=main_menu(),
             )
+            await _untrack_all(bot, uid)
             _track(uid, "menu", r.message_id)
         except Exception:
             logging.exception("greeting to %s failed", uid)
@@ -67,6 +65,8 @@ def main():
     async def _start_deleter(bot: Bot):
         start_deleter(bot)
     dp.startup.register(_start_deleter)
+    dp.startup.register(start_scheduled_visits)
+    dp.shutdown.register(stop_scheduled_visits)
 
     if config.mode != "webhook":
         import asyncio
