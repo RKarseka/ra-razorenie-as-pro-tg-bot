@@ -1582,10 +1582,6 @@ async def callback_service(c: types.CallbackQuery):
         service = place.services[index]
     except (TypeError, KeyError, ValueError):
         return await c.answer("Список устарел — выбери объект заново.", show_alert=True)
-    current = store.get(place.name)
-    if current and current.service_types.get(service) == "plus":
-        return await c.answer("Для услуги «Плюс» нужен отдельный сценарий посещения.",
-                              show_alert=True)
     _pending_svc.pop(c.from_user.id, None)
     await c.answer(service)
     await _drop(c.message)
@@ -2908,8 +2904,8 @@ async def _dispatch_scheduled_visit(bot, job):
         error = "время запуска прошло больше 15 минут назад"
     elif not place:
         error = "объект удалён"
-    elif service and (service not in place.services or place.service_types.get(service) == "plus"):
-        error = "услуга больше не доступна для обычного визита"
+    elif service and service not in place.services:
+        error = "услуга больше недоступна"
     elif not service and place.services:
         error = "у объекта появились услуги — выбери одну и запланируй заново"
     elif admins and _secs_until_close() <= 0:

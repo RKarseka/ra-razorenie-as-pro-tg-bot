@@ -466,15 +466,11 @@ class Device:
                 return "plus"
         return "standard"
 
-    def _ordinary_service_target(self, xml, service):
+    def _visit_service_target(self, xml, service):
         wanted = self._norm(service)
 
         def matches(labels):
-            if self._norm(labels[0]) != wanted:
-                return False
-            if self._service_type(labels) == "plus":
-                raise DeviceError("Это услуга «Плюс». Для неё нужен отдельный сценарий посещения.")
-            return True
+            return self._norm(labels[0]) == wanted
 
         return self._discovery_target(xml, matches)
 
@@ -482,7 +478,7 @@ class Device:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             self._check_cancel()
-            point = self._ordinary_service_target(d.dump_hierarchy(), service)
+            point = self._visit_service_target(d.dump_hierarchy(), service)
             if point is not None:
                 return point
             time.sleep(0.5)
