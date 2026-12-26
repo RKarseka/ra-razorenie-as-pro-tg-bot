@@ -37,7 +37,6 @@ device = Device(
     config.device_serial, config.allsports_pkg, config.device_pin,
     profile=os.getenv("DEVICE_PROFILE", "phone"),
 )
-device.real_location = store.get_setting("fakegps", "1") != "1"
 android_vm = AndroidVM()
 
 # Pending venue picks per user: names discovered by /addplace.
@@ -688,8 +687,7 @@ async def discover_venues(m: types.Message, uid: int, name: str,
     retry = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Повторить поиск", callback_data=f"venue_retry:{token}"),
     ]])
-    progress = await m.answer("Ищу заведения рядом с Android…" if device.real_location
-                              else "Смотрю, какие заведения рядом с этой точкой…")
+    progress = await m.answer("Смотрю, какие заведения рядом с этой точкой…")
     session = device.venue_discovery(latitude, longitude)
     opened = False
     stage = "открыть список"
@@ -1597,20 +1595,13 @@ async def _manual_plus(m, uid, venue, service):
             except Exception:
                 log.exception("Manual All Sports launch failed")
                 return await m.answer("Не удалось открыть All Sports. Проверьте Android. Запрос не отправлен.")
-            try:
-                opened = await run_in_thread(device.open_catalog_venue, venue)
-            except Exception:
-                log.exception("Could not verify manual venue card")
-                opened = False
-            hint = ("Карточка открыта. Выберите услугу" if opened else
-                    "Карточку подтвердить не удалось. Выберите заведение и услугу")
             token = secrets.token_hex(6)
             done = asyncio.Event()
             keyboard = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="Завершить ручной сеанс", callback_data=f"manualdone:{token}")
             ]])
             text = (f"➕ {_visit_name(venue)}\n{service}\n"
-                    f"Откройте «Android Redroid» на рабочем столе. {hint} "
+                    f"Откройте «Android Redroid» на рабочем столе. Выберите заведение и услугу "
                     "в All Sports и отправьте запрос вручную. Бот ждёт 10 минут.")
             _manual_sessions[uid, token] = done
             try:
@@ -1638,9 +1629,9 @@ async def callback_service(c: types.CallbackQuery):
     current = store.get(place.name)
     if not current or service not in current.services:
         return await c.answer("Список изменился. Выберите объект заново.", show_alert=True)
-    if current.service_types.get(service) == "plus" and not device.real_location:
+    if current.service_types.get(service) == "plus":
         if draft.get("scheduled"):
-            return await c.answer("Для планирования «Плюс» отключите FakeGPS в настройках.",
+            return await c.answer("Для «Плюс» выберите «Запросить визит» для ручной отправки.",
                                   show_alert=True)
         if _checkin_lock.locked() or _pending_req:
             return await c.answer("Android занят. Завершите текущий визит.", show_alert=True)
@@ -1998,7 +1989,6 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
                               reply_markup=main_menu())
     _track(uid, "checkin", progress.message_id)
     loop = asyncio.get_running_loop()
-    visit_label = _visit_name(place.name)
     last_step = ["connect"]
     request_sent_notices = None
 
@@ -2025,7 +2015,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
         else:
             label = name
         asyncio.run_coroutine_threadsafe(
-            _set_progress(f"{visit_label}: {label}…"), loop
+            _set_progress(f"{_visit_name(place.name)}: {label}…"), loop
         )
         if name == "await_outcome" and request_sent_notices is None:
             request_sent_notices = asyncio.run_coroutine_threadsafe(
@@ -2038,8 +2028,6 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
     notified_admins: set[int] = set()
     retry_prepared = False
     try:
-        if service and place.service_types.get(service) == "plus" and not device.real_location:
-            raise DeviceError("Для автоматического визита «Плюс» выключите FakeGPS в настройках.")
         log.info("checkin: connecting to device")
         await asyncio.wait_for(run_in_thread(connect_device), timeout=120)
         device_ready = True
@@ -2072,7 +2060,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
             geo = (f"📍 {sp[0]},{sp[1]} → {sp[2]:.6f},{sp[3]:.6f} "
                    f"(смещение {sp[4]:.0f} м)")
         else:
-            geo = "📍 Геолокация Android без FakeGPS"
+            geo = f"📍 {place.lat},{place.lon}"
         outcome = next(
             (s.name for s in reversed(steps) if s.name.startswith("outcome_")),
             "",
@@ -2709,15 +2697,11 @@ async def callback_android(c: types.CallbackQuery):
 
 
 def _settings_kb() -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(
-        text="📍 FakeGPS: " + ("выкл · геолокация Android" if device.real_location else "вкл · точка заведения"),
-        callback_data="setfakegps")]]
-    if not device.real_location:
-        rows.append([InlineKeyboardButton(
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
             text="Смещение координат: "
-                 + ("вкл (10–30 м)" if store.jitter_on() else "выкл (точная точка)"),
-            callback_data="setjitter")])
-    return InlineKeyboardMarkup(inline_keyboard=rows + [
+                 + ("вкл (10-30 м)" if store.jitter_on() else "выкл (точная точка)"),
+            callback_data="setjitter")],
         [InlineKeyboardButton(
             text="✏️ Мой псевдоним",
             callback_data="setname")],
@@ -2739,45 +2723,10 @@ async def menu_settings(m: types.Message):
     _track(m.from_user.id, "settings", r.message_id)
 
 
-@router.callback_query(F.data == "setfakegps")
-async def callback_fakegps(c: types.CallbackQuery):
-    if c.from_user.id not in config.allowed_users:
-        return await c.answer()
-    if _checkin_lock.locked() or _pending_req:
-        return await c.answer("Дождитесь завершения работы с Android.", show_alert=True)
-    async with _checkin_lock:
-        real = not device.real_location
-        store.set_setting("fakegps", "0" if real else "1")
-        device.real_location = real
-        await c.answer("FakeGPS выключен" if real else "FakeGPS включён")
-        await c.message.edit_text("Настройки:", reply_markup=_settings_kb())
-        if not real:
-            return
-        with android_vm.session():
-            try:
-                await run_in_thread(connect_device)
-                await run_in_thread(device.stop_fakegps)
-                await run_in_thread(device.verify_real_location)
-                text = "Android сообщает свежую позицию без имитации. Проверю её снова при визите."
-            except DeviceError as exc:
-                log.warning("Location check failed: %s", type(exc).__name__)
-                text = ("FakeGPS выключен в боте. Позиция Android без имитации пока не подтверждена. "
-                        "Без свежей позиции визит не запустится.")
-            except Exception:
-                log.exception("Location source unavailable")
-                text = ("FakeGPS выключен в боте. Не удалось проверить Android. "
-                        "При следующем подключении бот повторит проверку перед визитом.")
-            finally:
-                android_vm.pause_after_session("location mode check")
-        await c.message.answer(text)
-
-
 @router.callback_query(F.data == "setjitter")
 async def callback_set_jitter(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
         return await c.answer()
-    if device.real_location:
-        return await c.answer("Смещение доступно только с FakeGPS.", show_alert=True)
     on = store.jitter_on()
     store.set_setting("jitter", "0" if on else "1")
     await c.message.edit_text("Настройки:", reply_markup=_settings_kb())
@@ -3001,9 +2950,7 @@ async def _dispatch_scheduled_visit(bot, job):
         error = "время запуска прошло больше 15 минут назад"
     elif not place:
         error = "объект удалён"
-    elif service and place.service_types.get(service) == "plus" and not device.real_location:
-        error = "для запланированного визита «Плюс» требуется геолокация Android без FakeGPS"
-    elif service and service not in place.services:
+    elif service and (service not in place.services or place.service_types.get(service) == "plus"):
         error = "услуга больше не доступна для обычного визита"
     elif not service and place.services:
         error = "у объекта появились услуги — выбери одну и запланируй заново"

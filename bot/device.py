@@ -88,7 +88,6 @@ class Device:
         self.allsports_pkg = allsports_pkg
         self.pin = pin
         self.profile = profile
-        self.real_location = False
         # (req_lat, req_lon, act_lat, act_lon, offset_m) of the last spoof
         self.last_spoof: tuple | None = None
         self._cancel = threading.Event()
@@ -164,8 +163,6 @@ class Device:
         raise DeviceError("FakeGPS service unavailable for Android user 0")
 
     def set_location(self, lat: float, lon: float, jitter: bool = True) -> None:
-        if self.real_location:
-            raise DeviceError("FakeGPS отключён в настройках.")
         if jitter:
             actual_lat, actual_lon, offset_m = jitter_location(lat, lon)
             log.info(
@@ -188,54 +185,7 @@ class Device:
             "--es", "long", str(actual_lon),
         )
 
-    def stop_fakegps(self):
-        self.last_spoof = None
-        self._adb("shell", "am", "force-stop", "com.lexa.fakegps", timeout=10)
-
-    @staticmethod
-    def has_fresh_location(report, uptime):
-        # Android 13 reports elapsedRealtime as a duration since boot.
-        providers = report.split("Location Provider Managers:", 1)[-1]
-        if re.search(r"(?m)^\s*\w+ provider \[mock\]:", providers):
-            return False
-        fresh = False
-        for line in providers.splitlines():
-            if "last location=Location[" not in line:
-                continue
-            if re.search(r"\bmock\b", line, re.I):
-                return False
-            if not re.search(r"Location\[(gps|network) ", line):
-                continue
-            stamp = re.search(r"\bet=\+([0-9dhms]+)(?=\s|\])", line)
-            if not stamp:
-                continue
-            parts = re.fullmatch(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?(?:(\d+)ms)?", stamp[1])
-            if not parts:
-                continue
-            seconds = sum(int(n or 0) * scale for n, scale in
-                          zip(parts.groups(), (86400, 3600, 60, 1, 0.001)))
-            if 0 <= uptime - seconds <= 60:
-                fresh = True
-        return fresh
-
-    def verify_real_location(self, wait=0):
-        enabled = self._adb("shell", "cmd", "location", "is-location-enabled", timeout=5)
-        if enabled.strip() != "true":
-            raise DeviceError("Геолокация Android выключена или недоступна. Запрос не отправлен.")
-        deadline = time.monotonic() + wait
-        while True:
-            report = self._adb("shell", "dumpsys", "location", timeout=10)
-            uptime = float(self._adb("shell", "cat", "/proc/uptime", timeout=5).split()[0])
-            if self.has_fresh_location(report, uptime):
-                return
-            if time.monotonic() >= deadline:
-                raise DeviceError("Android не подтвердил свежую позицию GPS или сети без имитации. "
-                                  "Проверьте источник геолокации устройства. Запрос не отправлен.")
-            time.sleep(2)
-
     def clear_location(self) -> None:
-        if self.real_location:
-            return
         self._adb(
             "shell", "am", "start-foreground-service", *self._fakegps_user(FAKEGPS_STOP),
             "-a", FAKEGPS_STOP,
@@ -380,11 +330,8 @@ class Device:
         time.sleep(1)
 
         step("set_location")
-        if self.real_location:
-            self.stop_fakegps()
-        else:
-            self.set_location(lat, lon, jitter=jitter)
-            time.sleep(8)
+        self.set_location(lat, lon, jitter=jitter)
+        time.sleep(8)  # let the fake fix settle before the app reads it
 
         step("open_allsports")
         self.open_allsports()
@@ -410,7 +357,8 @@ class Device:
                 return n == want
             return self._xml_find(d, match)
 
-        # An empty nearby list can also mean no venue is in range.
+        # «Объектов поблизости не найдено» — the app never picked up the
+        # spoofed fix; waiting won't help, only an app restart does.
         empty_re = "(?i).*объектов поблизости не найдено.*"
 
         def list_empty() -> bool:
@@ -429,13 +377,10 @@ class Device:
                 step(f"restart_app_{app_try + 1}")  # reports progress too
                 self.close_allsports()
                 time.sleep(2)
-                if not self.real_location:
-                    self.set_location(lat, lon, jitter=jitter)
-                    time.sleep(3)
+                self.set_location(lat, lon, jitter=jitter)
+                time.sleep(3)
                 self.open_allsports()
                 time.sleep(6)
-            if self.real_location:
-                self.verify_real_location(wait=12)
             try:
                 self._open_geo_list(d)
             except AlreadyVisited:
@@ -481,8 +426,6 @@ class Device:
             raise DeviceError(
                 f"venue '{place_name}' not found in geo list. Saw:\n{listed}")
 
-        if self.real_location:
-            self.verify_real_location()
         step("verify_ready")
         if d.app_current().get("package") != self.allsports_pkg:
             raise DeviceError("All Sports не на переднем плане.")
@@ -529,8 +472,8 @@ class Device:
         def matches(labels):
             if self._norm(labels[0]) != wanted:
                 return False
-            if not self.real_location and self._service_type(labels) == "plus":
-                raise DeviceError("Для автоматического визита «Плюс» выключите FakeGPS в настройках.")
+            if self._service_type(labels) == "plus":
+                raise DeviceError("Это услуга «Плюс». Для неё нужен отдельный сценарий посещения.")
             return True
 
         return self._discovery_target(xml, matches)
@@ -572,8 +515,6 @@ class Device:
         if service is not None:
             step("select_service")
             point = self._find_visit_service(d, service)
-            if self.real_location:
-                self.verify_real_location()
             self._check_cancel()
             d.click(*point)
             steps.append(Step("service_selected", self.screenshot()))
@@ -600,8 +541,6 @@ class Device:
         if not sent:
             step("tap_checkin")
             time.sleep(2)
-            if self.real_location:
-                self.verify_real_location()
             # Supplier bottom sheet -> Check in button
             checkin_btn_re = "(?is).*(check.?in|отметиться|отметить|чек.?ин|записаться|забронировать|посетить).*"
             if not tap(checkin_btn_re, timeout=8):
@@ -615,8 +554,6 @@ class Device:
                 tap("(?is).*(location|geo|near me|гео|локац).*", timeout=5)
                 time.sleep(3)
             confirm_re = "(?is).*(confirm|yes|ok|подтвердить|да\b|ок\b).*"
-            if self.real_location:
-                self.verify_real_location()
             tap(confirm_re, timeout=3)
             time.sleep(3)
 
@@ -789,43 +726,6 @@ class Device:
     def _no_nearby_venues(xml):
         return "объектов поблизости не найдено" in xml.casefold()
 
-    def open_catalog_venue(self, name: str) -> bool:
-        """Navigate only the public directory, stopping at the venue card."""
-        def exact(text):
-            return " ".join(text.casefold().split())
-
-        wanted = exact(name)
-        xml = self._discovery_snapshot()
-        tab = self._discovery_target(xml, lambda labels: exact(labels[0]) in {"объекты", "venues"})
-        if not tab:
-            return False
-        self._discovery_tap(tab)
-        first = self._wait_discovery(self._venue_rows, 6)
-        if not first:
-            return False
-        for page in self._discovery_pages(first):
-            rows = [(title, address) for title, address in self._venue_rows(page)
-                    if exact(title) == wanted]
-            if not rows:
-                continue
-            if len(rows) != 1:
-                return False
-            point = self._discovery_target(page, lambda labels: len(labels) >= 2
-                                           and exact(labels[0]) == wanted
-                                           and labels[1].strip() == rows[0][1])
-            if not point:
-                return False
-            self._discovery_tap(point)
-
-            def on_card(screen):
-                return not self._venue_rows(screen) and any(
-                    exact(line) == wanted for node in self._discovery_nodes(screen)
-                    for line in self._node_labels(node)
-                )
-
-            return self._wait_discovery(on_card, 6) is not None
-        return False
-
     def _open_discovery_list(self):
         visit = lambda labels: self._norm(labels[0]) in {"новый визит", "new visit", "new check in"}
         location = lambda labels: self._norm(labels[0]).startswith(
@@ -868,15 +768,10 @@ class Device:
         try:
             self.wake_and_unlock()
             self.close_allsports()
-            if self.real_location:
-                self.stop_fakegps()
-            else:
-                self.set_location(lat, lon, jitter=jitter)
-                location_started = True
-                time.sleep(3)
+            self.set_location(lat, lon, jitter=jitter)
+            location_started = True
+            time.sleep(3)
             self.open_allsports()
-            if self.real_location:
-                self.verify_real_location(wait=15)
             yield self._open_discovery_list()
         finally:
             try:
