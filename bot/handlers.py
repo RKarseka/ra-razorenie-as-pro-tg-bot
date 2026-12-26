@@ -2515,8 +2515,18 @@ async def cmd_update(m: types.Message, uid: int | None = None):
         stderr=asyncio.subprocess.STDOUT,
     )
     out, _ = await proc.communicate()
+    if proc.returncode:
+        reason = "Git не смог загрузить изменения. Проверьте доступ к репозиторию и ветку."
+        if b"would be overwritten" in out:
+            reason = "Обновление затронет локальные изменения на сервере."
+        elif b"fast-forward" in out.lower():
+            reason = "История ветки на сервере разошлась с GitHub."
+        notice = await m.answer(f"⚠️ Обновление не выполнено. {reason} Бот продолжает работу.",
+                                reply_markup=main_menu())
+        _track(uid, "update", notice.message_id)
+        return
     text = out.decode(errors="replace").strip()[:3500]
-    m1 = await m.answer(f"```\n{text}\n```", parse_mode="Markdown")
+    m1 = await m.answer(text or "Git завершил обновление.", parse_mode=None)
     m2 = await m.answer(
         "Перезапускаю бота… (если он молчит пару минут — проверь journalctl)",
         reply_markup=main_menu())
