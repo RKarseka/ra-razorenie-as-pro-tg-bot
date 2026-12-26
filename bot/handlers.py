@@ -1989,6 +1989,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
                               reply_markup=main_menu())
     _track(uid, "checkin", progress.message_id)
     loop = asyncio.get_running_loop()
+    visit_label = _visit_name(place.name)
     last_step = ["connect"]
     request_sent_notices = None
 
@@ -2015,7 +2016,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
         else:
             label = name
         asyncio.run_coroutine_threadsafe(
-            _set_progress(f"{_visit_name(place.name)}: {label}…"), loop
+            _set_progress(f"{visit_label}: {label}…"), loop
         )
         if name == "await_outcome" and request_sent_notices is None:
             request_sent_notices = asyncio.run_coroutine_threadsafe(
