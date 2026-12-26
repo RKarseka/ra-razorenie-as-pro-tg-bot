@@ -1571,50 +1571,6 @@ async def offer_services(m: types.Message, uid: int, place, *, scheduled=False) 
     await m.answer(text, reply_markup=keyboard)
 
 
-_manual_sessions: dict[tuple[int, str], asyncio.Event] = {}
-
-
-@router.callback_query(F.data.startswith("manualdone:"))
-async def manual_done(c: types.CallbackQuery):
-    event = _manual_sessions.get((c.from_user.id, c.data.split(":", 1)[1]))
-    if event is None:
-        return await c.answer("Сеанс уже завершён.")
-    event.set()
-    await c.answer()
-
-
-async def _manual_plus(m, uid, venue, service):
-    if _checkin_lock.locked() or _pending_req:
-        return await m.answer("Android занят. Выберите услугу позже.")
-    async with _checkin_lock:
-        with android_vm.session():
-            await m.answer("Открываю All Sports для ручного визита…")
-            try:
-                await run_in_thread(connect_device)
-                await run_in_thread(device.open_allsports)
-            except Exception:
-                log.exception("Manual All Sports launch failed")
-                return await m.answer("Не удалось открыть All Sports. Проверьте Android. Запрос не отправлен.")
-            token = secrets.token_hex(6)
-            done = asyncio.Event()
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Завершить ручной сеанс", callback_data=f"manualdone:{token}")
-            ]])
-            text = (f"➕ {_visit_name(venue)}\n{service}\n"
-                    f"Откройте «Android Redroid» на рабочем столе. Выберите заведение и услугу "
-                    "в All Sports и отправьте запрос вручную. Бот ждёт 10 минут.")
-            _manual_sessions[uid, token] = done
-            try:
-                notice = await m.answer(text, reply_markup=keyboard)
-                try:
-                    await asyncio.wait_for(done.wait(), 600)
-                except asyncio.TimeoutError:
-                    pass
-            finally:
-                _manual_sessions.pop((uid, token), None)
-            await notice.edit_text(f"Ручной сеанс завершён.\n{_visit_name(venue)} · {service}")
-
-
 @router.callback_query(F.data.startswith("svc:"))
 async def callback_service(c: types.CallbackQuery):
     if c.from_user.id not in config.allowed_users:
@@ -1627,18 +1583,9 @@ async def callback_service(c: types.CallbackQuery):
     except (TypeError, KeyError, ValueError):
         return await c.answer("Список устарел — выбери объект заново.", show_alert=True)
     current = store.get(place.name)
-    if not current or service not in current.services:
-        return await c.answer("Список изменился. Выберите объект заново.", show_alert=True)
-    if current.service_types.get(service) == "plus":
-        if draft.get("scheduled"):
-            return await c.answer("Для «Плюс» выберите «Запросить визит» для ручной отправки.",
-                                  show_alert=True)
-        if _checkin_lock.locked() or _pending_req:
-            return await c.answer("Android занят. Завершите текущий визит.", show_alert=True)
-        _pending_svc.pop(c.from_user.id)
-        await c.answer("Открываю All Sports")
-        await _drop(c.message)
-        return await _manual_plus(c.message, c.from_user.id, current.name, service)
+    if current and current.service_types.get(service) == "plus":
+        return await c.answer("Для услуги «Плюс» нужен отдельный сценарий посещения.",
+                              show_alert=True)
     _pending_svc.pop(c.from_user.id, None)
     await c.answer(service)
     await _drop(c.message)
