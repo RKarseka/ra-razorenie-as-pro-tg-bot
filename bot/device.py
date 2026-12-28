@@ -723,15 +723,23 @@ class Device:
         return "объектов поблизости не найдено" in xml.casefold()
 
     def _open_discovery_list(self):
-        visit = lambda labels: self._norm(labels[0]) in {"новый визит", "new visit", "new check in"}
+        def visit(labels):
+            return any(re.search(r"\b(?:новый визит|new visit|new check ?in)\b", self._norm(label))
+                       for label in labels)
         location = lambda labels: self._norm(labels[0]).startswith(
             ("вход по локац", "by location", "enter by location")
         )
         visited = lambda xml: "уже совершили визит" in xml.casefold()
-        xml = self._wait_discovery(
-            lambda screen: visited(screen) or self._discovery_target(screen, location)
-            or self._discovery_target(screen, visit), 12,
-        )
+        def ready(screen):
+            return (visited(screen) or self._discovery_target(screen, location)
+                    or self._discovery_target(screen, visit))
+
+        xml = self._wait_discovery(ready, 12)
+        if xml is None:
+            log.warning("All Sports visit tab not ready; restarting the app once")
+            self.close_allsports()
+            self.open_allsports()
+            xml = self._wait_discovery(ready, 12)
         if xml is None:
             raise DeviceError("All Sports не показал вкладку «Новый визит».")
         if visited(xml):
