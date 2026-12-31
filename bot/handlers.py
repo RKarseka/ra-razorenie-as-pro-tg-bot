@@ -7,7 +7,7 @@ import os
 import subprocess
 import time
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from functools import wraps
 from types import SimpleNamespace
@@ -26,8 +26,9 @@ from aiogram.types import (
 
 from .android_vm import AndroidVM
 from .config import config
-from .device import Device, DeviceError, CheckinCancelled
+from .device import AlreadyVisited, Device, DeviceError, CheckinCancelled
 from .storage import PlaceStore
+from .visit_schedule import EVERY_DAY, MINSK as _TZ3, WEEKDAYS, first_matching_day, local_day
 
 log = logging.getLogger(__name__)
 
@@ -156,13 +157,10 @@ def admin_menu() -> ReplyKeyboardRemove:
     return ReplyKeyboardRemove()
 
 
-_TZ3 = timezone(timedelta(hours=3))
-
-
 def _secs_until_close() -> float:
-    """Seconds until 22:30 today (UTC+3). 0 when already past."""
+    """Seconds until today’s configured deadline in Minsk."""
     now = datetime.now(_TZ3)
-    deadline = now.replace(hour=22, minute=30, second=0, microsecond=0)
+    deadline = datetime.combine(now.date(), config.visit_deadline, _TZ3)
     return max(0.0, (deadline - now).total_seconds())
 
 
@@ -1568,7 +1566,10 @@ async def offer_services(m: types.Message, uid: int, place, *, scheduled=False) 
         return await perform_checkin(m, place)
     draft = _pending_svc[uid] = {"place": place, "token": secrets.token_hex(4), "scheduled": scheduled}
     text, keyboard = _visit_service_panel(draft)
-    await m.answer(text, reply_markup=keyboard)
+    if scheduled:
+        await m.edit_text(text, reply_markup=keyboard)
+    else:
+        await m.answer(text, reply_markup=keyboard)
 
 
 @router.callback_query(F.data.startswith("svc:"))
@@ -1584,9 +1585,9 @@ async def callback_service(c: types.CallbackQuery):
         return await c.answer("Список устарел — выбери объект заново.", show_alert=True)
     _pending_svc.pop(c.from_user.id, None)
     await c.answer(service)
-    await _drop(c.message)
     if draft.get("scheduled"):
         return await _offer_schedule_time(c.message, c.from_user.id, place.name, service)
+    await _drop(c.message)
     await perform_checkin(c.message, place, service)
 
 
@@ -1651,9 +1652,10 @@ async def _wait_invitation(pending):
 async def _request_admin_ready(m, place, service, admins, req_id, notified) -> tuple[bool, asyncio.Task | None]:
     uid = m.chat.id
     svc = f" · {service}" if service else ""
+    deadline_label = config.visit_deadline.strftime("%H:%M")
     seconds = _secs_until_close()
     if seconds <= 0:
-        raise DeviceError("Приём запросов на сегодня завершён в 22:30 по Минску.")
+        raise DeviceError(f"Приём запросов на сегодня завершён в {deadline_label} по Минску.")
     if _pending_req:
         raise DeviceError("Сначала закройте предыдущий запрос.")
     store.close_open_requests()
@@ -1668,7 +1670,7 @@ async def _request_admin_ready(m, place, service, admins, req_id, notified) -> t
         what = service or place.name
         text = (f"Привет. Давай отметим «{what}» от {owner_name}.\n"
                 f"Заведение: «{place.name}» — готов подтвердить?\n"
-                "Ответить можно до 22:30 по Минску.")
+                f"Ответить можно до {deadline_label} по Минску.")
         pending["sending"] = True
         for aid in set(admins):
             if pending["result"] is not None or time.time() >= pending["deadline"]:
@@ -1693,7 +1695,7 @@ async def _request_admin_ready(m, place, service, admins, req_id, notified) -> t
                 await _untrack(m.bot, uid, "req")
                 r = await m.answer(
                     f"📨 Запрос отправлен администраторам «{_visit_name(place.name)}»{svc}.\n"
-                    "⏳ Жду готовности до 22:30 по Минску.",
+                    f"⏳ Жду готовности до {deadline_label} по Минску.",
                     reply_markup=main_menu())
             except Exception:
                 log.exception("Could not display waiting status to the request owner")
@@ -1749,7 +1751,7 @@ async def _request_admin_ready(m, place, service, admins, req_id, notified) -> t
         _track_more(uid, "req", rr.message_id)
     else:
         rr = await m.answer(f"⏱ Не дождался готовности администратора "
-                            f"«{_visit_name(place.name)}» до 22:30 — запрос закрыт.",
+                            f"«{_visit_name(place.name)}» до {deadline_label} — запрос закрыт.",
                             reply_markup=main_menu())
         _track_more(uid, "req", rr.message_id)
         await _broadcast(m.bot, place.name, uid,
@@ -1894,7 +1896,7 @@ def _cancel_active_visit():
 
 @android_job
 async def _run_checkin(m: types.Message, place, service: str | None = None,
-                       req_id: str | None = None, *, admins=(), supersede=True):
+                       req_id: str | None = None, *, admins=(), supersede=True, scheduled_day=None):
     global _active_visit
     if _pending_req:
         return await m.answer("Уже есть запрос на визит. Чтобы заменить его, нажми «Остановить визит».",
@@ -1917,14 +1919,20 @@ async def _run_checkin(m: types.Message, place, service: str | None = None,
         _active_visit = True
         device.begin_checkin()
         try:
-            await _checkin_locked(m, place, service, req_id, admins)
+            await _checkin_locked(m, place, service, req_id, admins, scheduled_day=scheduled_day)
         finally:
             _active_visit = False
 
 
 async def _checkin_locked(m: types.Message, place, service: str | None = None,
-                          req_id: str | None = None, admins=()):
+                          req_id: str | None = None, admins=(), *, scheduled_day=None):
     uid = m.chat.id
+    if scheduled_day is not None:
+        today = datetime.now(_TZ3).date()
+        if scheduled_day != today:
+            return await m.answer("Дата запланированного визита прошла.")
+        if store.get_setting("last_confirmed_visit_day") == today.isoformat():
+            return await m.answer(_VISIT_ALREADY_COMPLETED)
     # New run = new screen: sweep all tracked leftovers except the
     # keyboard anchor (deleting it would hide the reply keyboard).
     await _untrack_all(m.bot, uid, skip={"menu"})
@@ -1995,6 +2003,9 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
                 return
             await run_in_thread(connect_device)
             device.ensure_checkin_active()
+        if scheduled_day is not None and scheduled_day != datetime.now(_TZ3).date():
+            await m.answer("Дата запланированного визита прошла.")
+            return
         steps = await run_in_thread(device.submit_checkin, prepared,
                                     on_step=on_step, service=service)
         needs_cleanup = False
@@ -2010,6 +2021,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
             "",
         )
         if outcome == "outcome_confirmed":
+            store.set_setting("last_confirmed_visit_day", datetime.now(_TZ3).date().isoformat())
             android_vm.pause_after_session("confirmed visit")
             final = f"✅ Визит подтверждён администратором.\n{geo}"
             state = "confirmed"
@@ -2066,6 +2078,12 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
         r = await m.answer("🚫 Заезд отменён.",
                            reply_markup=main_menu())
         _track_more(uid, "req", r.message_id)
+    except AlreadyVisited:
+        store.set_setting("last_confirmed_visit_day", datetime.now(_TZ3).date().isoformat())
+        await _drop(progress)
+        await m.answer(_VISIT_ALREADY_COMPLETED, reply_markup=main_menu())
+        if req_id:
+            store.set_request_state(req_id, "closed")
     except Exception as e:
         log.exception("checkin failed")
         android_vm.pause_after_session("visit failed")
@@ -2131,6 +2149,7 @@ async def _checkin_locked(m: types.Message, place, service: str | None = None,
 
 
 _SCHEDULE_GRACE = 15 * 60
+_VISIT_ALREADY_COMPLETED = "Сегодня визит уже совершён. Второй визит за сутки невозможен."
 
 
 def _schedule_time(text, now=None):
@@ -2154,13 +2173,7 @@ def _scheduled_title(job, *, compact=False):
     return f"{due} · {venue}" + (f" · {job['service']}" if job["service"] else "")
 
 
-@router.message(F.text == BTN_SCHEDULE)
-@router.message(Command("schedule"))
-@owner_only
-async def menu_schedule(m: types.Message):
-    uid = m.from_user.id
-    _schedule_drafts.pop(uid, None)
-    _pending_svc.pop(uid, None)
+def _schedule_menu(uid):
     places = store.list()
     jobs = store.scheduled_visits(owner=uid)
     token = secrets.token_hex(5)
@@ -2177,11 +2190,24 @@ async def menu_schedule(m: types.Message):
     if jobs:
         text += "\nПланы по времени Минска можно отменить кнопкой ниже."
         for job in jobs:
-            line = f"\n• {_scheduled_title(job)}"
+            end = date.fromisoformat(job["until_day"]) if job["until_day"] else None
+            line = f"\n• {_scheduled_title(job)}" + _repeat_label(job["weekdays"], end)
             if len(text) + len(line) > 4000:
                 break
             text += line
-    await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else main_menu())
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+
+
+@router.message(F.text == BTN_SCHEDULE)
+@router.message(Command("schedule"))
+@owner_only
+async def menu_schedule(m: types.Message):
+    uid = m.from_user.id
+    _schedule_drafts.pop(uid, None)
+    _pending_svc.pop(uid, None)
+    text, keyboard = _schedule_menu(uid)
+    await _drop(m)
+    await m.answer(text, reply_markup=keyboard or main_menu())
 
 
 @router.callback_query(F.data.startswith("schplace:"))
@@ -2255,38 +2281,140 @@ async def _offer_schedule_time(m, uid, venue, service):
         "recent": store.recent_visit_times(uid, venue, service),
     }
     text, keyboard = _schedule_picker(draft)
-    await m.answer(text, reply_markup=keyboard)
+    draft["message_id"] = m.message_id
+    _touch_schedule_draft(uid, draft)
+    await m.edit_text(text, reply_markup=keyboard)
+
+
+def _touch_schedule_draft(uid, draft):
+    draft["expires"] = time.time() + 15 * 60
+    store.schedule_delete(uid, draft["message_id"], 15 * 60)
+
+
+def _schedule_draft(uid):
+    draft = _schedule_drafts.get(uid)
+    if draft and draft["expires"] <= time.time():
+        _schedule_drafts.pop(uid, None)
+        return None
+    return draft
 
 
 def _schedule_time_error(draft, due):
     if due.timestamp() <= time.time():
         return "Это время уже прошло. Выбери другое время или день."
-    if store.admins_for(draft["venue"]) and (due.hour, due.minute) >= (22, 30):
-        return "Для объекта с администраторами выбери время раньше 22:30 по Минску."
+    if store.admins_for(draft["venue"]) and due.time() >= config.visit_deadline:
+        return f"Для объекта с администраторами выбери время раньше {config.visit_deadline:%H:%M} по Минску."
     return None
+
+
+def _schedule_repeat_picker(draft):
+    token = draft["token"]
+    weekdays = draft.get("weekdays", 0)
+
+    def button(text, action):
+        return InlineKeyboardButton(text=text, callback_data=f"schrepeat:{token}:{action}")
+
+    rows = [
+        [button("Один раз", "once"), button("По дням недели", "weekly"),
+         button("Дни подряд", "daily")],
+    ]
+    if draft.get("repeat") == "weekly":
+        rows.append([button(("✓ " if weekdays & (1 << day) else "") + label, f"w{day}")
+                     for day, label in enumerate(WEEKDAYS)])
+    rows.append([button("Готово", "done"),
+                 InlineKeyboardButton(text="Отмена", callback_data=f"schdraftcancel:{token}")])
+    text = "Выбери повтор визита."
+    if draft.get("repeat") == "weekly":
+        text = "Выбери дни недели. Расписание будет действовать до отмены."
+    elif draft.get("repeat") == "daily":
+        text = "Введи число дней подряд, включая первый день. Например, 4."
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("schrepeat:"))
+async def callback_schedule_repeat(c: types.CallbackQuery):
+    uid = c.from_user.id
+    draft = _schedule_draft(uid)
+    _, token, action = c.data.split(":", 2)
+    if (uid not in config.allowed_users or not draft or token != draft["token"]
+            or "due" not in draft or c.message.message_id != draft["message_id"]):
+        return await c.answer("Выбор устарел.")
+    due = datetime.fromtimestamp(draft["due"], _TZ3)
+    if action == "open":
+        draft["picking_repeat"] = True
+    elif not draft.get("picking_repeat"):
+        return await c.answer("Выбор устарел.")
+    elif action == "once":
+        draft.update(repeat=None, weekdays=0, days=None)
+    elif action == "weekly":
+        draft.update(repeat="weekly", weekdays=draft.get("weekdays") or 1 << due.weekday(), days=None)
+    elif action == "daily":
+        draft.update(repeat="daily", weekdays=0, days=None)
+    elif action in {f"w{day}" for day in range(7)} and draft.get("repeat") == "weekly":
+        draft["weekdays"] ^= 1 << int(action[1:])
+    elif action == "done":
+        if draft.get("repeat") == "weekly" and not draft["weekdays"]:
+            return await c.answer("Выбери хотя бы один день недели.", show_alert=True)
+        if draft.get("repeat") == "daily" and draft["days"] is None:
+            return await c.answer("Введи число дней подряд.", show_alert=True)
+        text, keyboard = _schedule_preview(draft, due)
+        await c.answer()
+        _touch_schedule_draft(uid, draft)
+        return await c.message.edit_text(text, reply_markup=keyboard)
+    else:
+        return await c.answer("Выбор устарел.")
+    text, keyboard = _schedule_repeat_picker(draft)
+    await c.answer()
+    _touch_schedule_draft(uid, draft)
+    await c.message.edit_text(text, reply_markup=keyboard)
+
+
+def _schedule_recurrence(draft, due):
+    if draft.get("repeat") == "weekly":
+        start = first_matching_day(due.date(), draft["weekdays"], None)
+        if start is None:
+            raise ValueError("Нет доступной даты для выбранных дней недели.")
+        return datetime.combine(start, due.time(), _TZ3), draft["weekdays"], None
+    if draft.get("repeat") == "daily":
+        return due, EVERY_DAY, due.date() + timedelta(days=draft["days"] - 1)
+    return due, 0, None
+
+
+def _repeat_label(weekdays, end):
+    if not weekdays:
+        return ""
+    if end:
+        return f" · ежедневно до {end:%d.%m.%Y} включительно"
+    days = ", ".join(label for day, label in enumerate(WEEKDAYS) if weekdays & (1 << day))
+    return f" · каждую неделю ({days})"
 
 
 def _schedule_preview(draft, due):
     draft["day"] = due.date()
     draft["due"] = due.timestamp()
     draft["awaiting_time"] = False
+    draft["picking_repeat"] = False
+    actual_due, weekdays, end = _schedule_recurrence(draft, due)
+    planned = {**draft, "due": actual_due.timestamp()}
     draft["token"] = secrets.token_hex(5)
     token = draft["token"]
     return (
-        f"Запланировать на {_scheduled_title(draft)} (Минск)?",
+        f"Запланировать на {_scheduled_title(planned)} (Минск)"
+        + _repeat_label(weekdays, end) + "?",
         InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Подтвердить", callback_data=f"schsave:{token}"),
             InlineKeyboardButton(text="Другое время", callback_data=f"schtime:{token}"),
             InlineKeyboardButton(text="Отмена", callback_data=f"schdraftcancel:{token}"),
-        ]]),
+        ], [InlineKeyboardButton(text="Настроить повтор", callback_data=f"schrepeat:{token}:open")]]),
     )
 
 
 @router.callback_query(F.data.startswith("schpick:"))
 async def callback_schedule_picker(c: types.CallbackQuery):
     uid = c.from_user.id
-    draft = _schedule_drafts.get(uid)
-    if uid not in config.allowed_users or not draft:
+    draft = _schedule_draft(uid)
+    if (uid not in config.allowed_users or not draft
+            or c.message.message_id != draft["message_id"]):
         return await c.answer("Выбор устарел.")
     _, token, action = c.data.split(":", 2)
     if token != draft["token"] or not draft["awaiting_time"]:
@@ -2327,14 +2455,15 @@ async def callback_schedule_picker(c: types.CallbackQuery):
             return await c.answer("Выбор устарел.")
         text, keyboard = _schedule_picker(draft)
     await c.answer()
+    _touch_schedule_draft(uid, draft)
     await c.message.edit_text(text, reply_markup=keyboard)
 
 
 @router.callback_query(F.data.startswith("schtime:"))
 async def callback_schedule_time(c: types.CallbackQuery):
     uid = c.from_user.id
-    draft = _schedule_drafts.get(uid)
-    if uid not in config.allowed_users or not draft or c.data != f"schtime:{draft['token']}":
+    draft = _schedule_draft(uid)
+    if (uid not in config.allowed_users or not draft or c.data != f"schtime:{draft['token']}" or c.message.message_id != draft["message_id"]):
         return await c.answer("Выбор устарел.")
     draft.update(token=secrets.token_hex(5), awaiting_time=True, hours=False, hour=None)
     draft.pop("due", None)
@@ -2342,16 +2471,19 @@ async def callback_schedule_time(c: types.CallbackQuery):
         draft["day"] = datetime.now(_TZ3).date()
     text, keyboard = _schedule_picker(draft)
     await c.answer()
+    _touch_schedule_draft(uid, draft)
     await c.message.edit_text(text, reply_markup=keyboard)
 
 
 @router.callback_query(F.data.startswith("schdraftcancel:"))
 async def callback_schedule_draft_cancel(c: types.CallbackQuery):
     uid = c.from_user.id
-    draft = _schedule_drafts.get(uid)
-    if uid not in config.allowed_users or not draft or c.data != f"schdraftcancel:{draft['token']}":
+    draft = _schedule_draft(uid)
+    if (uid not in config.allowed_users or not draft or c.data != f"schdraftcancel:{draft['token']}"
+            or c.message.message_id != draft["message_id"]):
         return await c.answer("Выбор устарел.")
     _schedule_drafts.pop(uid)
+    store.pop_delete(uid, draft["message_id"])
     await c.answer("Отменено.")
     await _drop(c.message)
 
@@ -2359,21 +2491,31 @@ async def callback_schedule_draft_cancel(c: types.CallbackQuery):
 @router.callback_query(F.data.startswith("schsave:"))
 async def callback_schedule_save(c: types.CallbackQuery):
     uid = c.from_user.id
-    draft = _schedule_drafts.get(uid)
-    if uid not in config.allowed_users or not draft or c.data != f"schsave:{draft['token']}" or "due" not in draft:
+    draft = _schedule_draft(uid)
+    if (uid not in config.allowed_users or not draft or c.data != f"schsave:{draft['token']}"
+            or "due" not in draft or draft.get("picking_repeat")
+            or c.message.message_id != draft["message_id"]):
         return await c.answer("Выбор устарел.")
-    error = _schedule_time_error(draft, datetime.fromtimestamp(draft["due"], _TZ3))
+    actual_due, weekdays, end = _schedule_recurrence(draft, datetime.fromtimestamp(draft["due"], _TZ3))
+    error = _schedule_time_error(draft, actual_due)
     if error:
         return await c.answer(error, show_alert=True)
-    job = {"id": secrets.token_hex(6), **draft}
-    store.add_scheduled_visit(job["id"], uid, job["venue"], job["service"], job["due"])
+    job = {**draft, "id": secrets.token_hex(6), "due": actual_due.timestamp()}
+    conflict = store.add_scheduled_visit(
+        job["id"], uid, job["venue"], job["service"], job["due"], weekdays, end,
+    )
+    if conflict is not None:
+        return await c.answer(f"На {conflict:%d.%m.%Y} уже запланирован визит.", show_alert=True)
     _schedule_drafts.pop(uid)
+    store.pop_delete(uid, draft["message_id"])
     await c.answer("Визит запланирован.")
     await c.message.edit_text(
-        f"🗓 Запланировано · {_scheduled_title(job)} (Минск).\n"
+        f"🗓 Запланировано · {_scheduled_title(job)} (Минск)"
+        + _repeat_label(weekdays, end) + ".\n"
         "В это время бот начнёт подготовку и, если у объекта есть администраторы, спросит их готовность.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Отменить визит", callback_data=f"schcancel:{job['id']}"),
+            InlineKeyboardButton(text="Отменить расписание" if weekdays else "Отменить визит",
+                                 callback_data=f"schcancel:{job['id']}"),
         ]]),
     )
 
@@ -2383,10 +2525,11 @@ async def callback_schedule_cancel(c: types.CallbackQuery):
     uid = c.from_user.id
     if uid not in config.allowed_users:
         return await c.answer()
-    if not store.change_schedule_state(c.data.removeprefix("schcancel:"), uid, "pending", "cancelled"):
+    if not store.cancel_scheduled_visit(c.data.removeprefix("schcancel:"), uid):
         return await c.answer("Визит уже отменён или запущен.", show_alert=True)
-    await c.answer("Запланированный визит отменён.")
-    await c.message.answer("Запланированный визит отменён. Остальные планы — в «Запланировать визит».")
+    await c.answer("План отменён.")
+    text, keyboard = _schedule_menu(uid)
+    await c.message.edit_text(text, reply_markup=keyboard)
 
 
 @router.message(F.text == BTN_CHECKIN)
@@ -2828,7 +2971,8 @@ async def _resume_invitation(bot, req, pending):
             await _run_checkin(_OwnerChan(bot, uid), place, req["service"] or None,
                                req_id, supersede=False)
         else:
-            label = {"timeout": "Срок ожидания истёк в 22:30", "declined": "Администраторы отказались",
+            deadline_label = datetime.fromtimestamp(pending["deadline"], _TZ3).strftime("%H:%M")
+            label = {"timeout": f"Срок ожидания истёк в {deadline_label}", "declined": "Администраторы отказались",
                      "cancelled": "Запрос отменён"}.get(result, "Запрос закрыт")
             await _schedule_notice(bot, uid, f"«{_visit_name(req['venue'])}» · {label}.")
     except Exception:
@@ -2900,8 +3044,18 @@ async def _dispatch_scheduled_visit(bot, job):
     if uid not in config.allowed_users:
         store.change_schedule_state(job_id, uid, "pending", "cancelled")
         return
-    if time.time() - job["due"] > _SCHEDULE_GRACE:
-        error = "время запуска прошло больше 15 минут назад"
+    now = time.time()
+    scheduled_day = local_day(job["due"])
+    if scheduled_day != local_day(now) or now - job["due"] > _SCHEDULE_GRACE:
+        error = "время запуска пропущено"
+    elif store.get_setting("last_confirmed_visit_day") == scheduled_day.isoformat():
+        if store.advance_scheduled_visit(job, "missed", now):
+            await _schedule_notice(bot, uid, _VISIT_ALREADY_COMPLETED)
+        return
+    elif store.scheduled_visit_already_started(job["due"]):
+        error = "другой запланированный визит сегодня уже был запущен"
+    elif _checkin_lock.locked() or _pending_req:
+        error = "другой визит или операция с Android ещё выполняется"
     elif not place:
         error = "объект удалён"
     elif service and service not in place.services:
@@ -2909,15 +3063,16 @@ async def _dispatch_scheduled_visit(bot, job):
     elif not service and place.services:
         error = "у объекта появились услуги — выбери одну и запланируй заново"
     elif admins and _secs_until_close() <= 0:
-        error = "время ожидания администратора закончилось в 22:30"
+        error = f"время ожидания администратора закончилось в {config.visit_deadline:%H:%M}"
     if error:
-        if store.change_schedule_state(job_id, uid, "pending", "missed"):
+        if store.advance_scheduled_visit(job, "missed", now):
             await _schedule_notice(bot, uid, f"⏱ {_scheduled_title(job)} — визит не запущен: {error}.")
         return
-    if not store.change_schedule_state(job_id, uid, "pending", "running"):
+    if not store.advance_scheduled_visit(job, "running", now):
         return
     try:
-        await _run_checkin(_OwnerChan(bot, uid), place, service, admins=admins, supersede=False)
+        await _run_checkin(_OwnerChan(bot, uid), place, service, admins=admins, supersede=False,
+                           scheduled_day=scheduled_day)
     except asyncio.CancelledError:
         # Keep 'running' on disk. A restart reports interruption, rather than replaying a visit.
         raise
@@ -2938,11 +3093,10 @@ async def _scheduled_visit_loop(bot):
                     "Проверь результат в All Sports перед повторным запуском.")
     while True:
         try:
-            if not _checkin_lock.locked() and not _pending_req:
-                jobs = store.scheduled_visits(due_by=time.time(), limit=1)
-                if jobs:
-                    await _dispatch_scheduled_visit(bot, jobs[0])
-                    continue
+            jobs = store.scheduled_visits(due_by=time.time(), limit=1)
+            if jobs:
+                await _dispatch_scheduled_visit(bot, jobs[0])
+                continue
         except Exception:
             log.exception("Schedule worker failed")
         await asyncio.sleep(5)
@@ -2969,7 +3123,28 @@ async def stop_scheduled_visits():
 @router.message(F.text)
 async def free_text(m: types.Message):
     uid = m.from_user.id
-    plan = _schedule_drafts.get(uid)
+    plan = _schedule_draft(uid)
+    if (uid in config.allowed_users and plan and plan.get("picking_repeat")
+            and plan.get("repeat") == "daily"):
+        due = datetime.fromtimestamp(plan["due"], _TZ3)
+        try:
+            days = int(m.text.strip())
+            if days < 2:
+                raise ValueError
+            due.date() + timedelta(days=days - 1)
+        except (ValueError, OverflowError):
+            await m.bot.edit_message_text(
+                "Нужно указать не менее двух дней. Например, 4.",
+                chat_id=m.chat.id, message_id=plan["message_id"],
+                reply_markup=_schedule_repeat_picker(plan)[1],
+            )
+            return await _drop(m)
+        plan["days"] = days
+        text, keyboard = _schedule_preview(plan, due)
+        _touch_schedule_draft(uid, plan)
+        await m.bot.edit_message_text(text, chat_id=m.chat.id, message_id=plan["message_id"],
+                                      reply_markup=keyboard)
+        return await _drop(m)
     if uid in config.allowed_users and plan and plan.get("awaiting_time"):
         try:
             due = _schedule_time(m.text, datetime.combine(
@@ -2981,7 +3156,10 @@ async def free_text(m: types.Message):
         if error:
             return await m.answer(error)
         text, keyboard = _schedule_preview(plan, due)
-        return await m.answer(text, reply_markup=keyboard)
+        _touch_schedule_draft(uid, plan)
+        await m.bot.edit_message_text(text, chat_id=m.chat.id, message_id=plan["message_id"],
+                                      reply_markup=keyboard)
+        return await _drop(m)
     draft = _balance_comment_drafts.get(uid)
     if uid in config.allowed_users and draft and not draft["text"]:
         comment = m.text.strip()

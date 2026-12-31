@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+
+from .visit_schedule import MINSK, first_matching_day, first_overlap, local_day
 
 
 @dataclass
@@ -64,6 +67,14 @@ class PlaceStore:
             "  venue TEXT NOT NULL, service TEXT,"
             "  due REAL NOT NULL, state TEXT NOT NULL DEFAULT 'pending')"
         )
+        schedule_columns = {row[1] for row in self.db.execute("PRAGMA table_info(visit_schedule)")}
+        for column, definition in (
+            ("weekdays", "INTEGER NOT NULL DEFAULT 0"),
+            ("until_day", "TEXT"),
+            ("series_id", "TEXT"),
+        ):
+            if column not in schedule_columns:
+                self.db.execute(f"ALTER TABLE visit_schedule ADD COLUMN {column} {definition}")
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS visit_schedule_due ON visit_schedule(state, due)"
         )
@@ -285,15 +296,76 @@ class PlaceStore:
 
     # ---------- scheduled visits ----------
 
-    def add_scheduled_visit(self, job_id, owner, venue, service, due):
-        self.db.execute(
-            "INSERT INTO visit_schedule(id, owner, venue, service, due) VALUES(?,?,?,?,?)",
-            (job_id, owner, venue, service, due),
-        )
-        self.db.commit()
+    def add_scheduled_visit(self, job_id, owner, venue, service, due, weekdays=0, end=None):
+        """Reserve dates account-wide and return the first conflicting date, if any."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            rows = self.db.execute(
+                "SELECT due, weekdays, until_day, state FROM visit_schedule "
+                "WHERE state IN ('pending','running','finished','interrupted')"
+            )
+            conflicts = []
+            for other_due, other_weekdays, other_end, state in rows:
+                overlap = first_overlap(due, weekdays, end, {
+                    "due": other_due,
+                    "weekdays": other_weekdays if state == "pending" else 0,
+                    "until_day": other_end,
+                })
+                if overlap is not None:
+                    conflicts.append(overlap)
+            if conflicts:
+                return min(conflicts)
+            self.db.execute(
+                "INSERT INTO visit_schedule(id, owner, venue, service, due, "
+                "weekdays, until_day, series_id) VALUES(?,?,?,?,?,?,?,?)",
+                (job_id, owner, venue, service, due, weekdays,
+                 end.isoformat() if end else None, job_id if weekdays else None),
+            )
+        return None
+
+    def cancel_scheduled_visit(self, job_id, owner):
+        with self.db:
+            row = self.db.execute(
+                "UPDATE visit_schedule SET state='cancelled' WHERE owner=? AND state='pending' "
+                "AND (id=? OR series_id=(SELECT series_id FROM visit_schedule WHERE id=? AND owner=?))",
+                (owner, job_id, job_id, owner),
+            )
+            return row.rowcount > 0
+
+    def advance_scheduled_visit(self, job, state, now):
+        """Consume this occurrence and persist its successor in one transaction."""
+        with self.db:
+            row = self.db.execute(
+                "UPDATE visit_schedule SET state=? WHERE id=? AND state='pending'",
+                (state, job["id"]),
+            )
+            if row.rowcount != 1:
+                return False
+            if job["weekdays"] and local_day(job["due"]) < date.max:
+                due = datetime.fromtimestamp(job["due"], MINSK)
+                start = max(due.date() + timedelta(days=1), local_day(now))
+                end = date.fromisoformat(job["until_day"]) if job["until_day"] else None
+                next_day = first_matching_day(start, job["weekdays"], end)
+                if next_day is not None:
+                    self.db.execute(
+                        "INSERT INTO visit_schedule(id, owner, venue, service, due, "
+                        "weekdays, until_day, series_id) VALUES(?,?,?,?,?,?,?,?)",
+                        (f"{job['series_id']}-{next_day:%Y%m%d}", job["owner"], job["venue"],
+                         job["service"], datetime.combine(next_day, due.time(), MINSK).timestamp(),
+                         job["weekdays"], job["until_day"], job["series_id"]),
+                    )
+        return True
+
+    def scheduled_visit_already_started(self, due):
+        midnight = datetime.combine(local_day(due), datetime.min.time(), MINSK)
+        return self.db.execute(
+            "SELECT 1 FROM visit_schedule WHERE due>=? AND due<? "
+            "AND state IN ('running','finished','interrupted') LIMIT 1",
+            (midnight.timestamp(), (midnight + timedelta(days=1)).timestamp()),
+        ).fetchone() is not None
 
     def scheduled_visits(self, *, owner=None, state="pending", due_by=None, limit=20):
-        sql = "SELECT id, owner, venue, service, due, state FROM visit_schedule WHERE state=?"
+        sql = "SELECT id, owner, venue, service, due, state, weekdays, until_day, series_id FROM visit_schedule WHERE state=?"
         args = [state]
         if owner is not None:
             sql += " AND owner=?"
@@ -303,7 +375,7 @@ class PlaceStore:
             args.append(due_by)
         sql += " ORDER BY due, id LIMIT ?"
         args.append(limit)
-        keys = ("id", "owner", "venue", "service", "due", "state")
+        keys = ("id", "owner", "venue", "service", "due", "state", "weekdays", "until_day", "series_id")
         return [dict(zip(keys, row)) for row in self.db.execute(sql, args)]
 
     def recent_visit_times(self, owner, venue, service):

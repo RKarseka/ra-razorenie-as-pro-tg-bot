@@ -384,7 +384,7 @@ class Device:
             try:
                 self._open_geo_list(d)
             except AlreadyVisited:
-                break
+                raise
             except DeviceError:
                 if app_try < 2:
                     continue
