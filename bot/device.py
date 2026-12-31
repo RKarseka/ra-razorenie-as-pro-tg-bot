@@ -344,7 +344,7 @@ class Device:
         time.sleep(6)
 
         d = u2.connect(self.serial)
-        steps.append(Step("allsports_home", self.screenshot()))
+        steps.append(Step("allsports_home"))
 
         step("new_checkin_tab")
 
@@ -396,7 +396,7 @@ class Device:
                     continue
                 raise
             time.sleep(3)
-            steps.append(Step("venue_list", self.screenshot()))
+            steps.append(Step("venue_list"))
 
             step("select_venue")
             # The list loads asynchronously after the location changes —
@@ -424,7 +424,7 @@ class Device:
             # Miss or an empty list — restart the app on the next pass.
         if target is not None:
             d.click(*target)
-        steps.append(Step("venue_selected", self.screenshot()))
+        steps.append(Step("venue_selected"))
         if target is None:
             if already_visited():
                 raise AlreadyVisited()
@@ -519,7 +519,7 @@ class Device:
             point = self._find_visit_service(d, service)
             self._check_cancel()
             d.click(*point)
-            steps.append(Step("service_selected", self.screenshot()))
+            steps.append(Step("service_selected"))
 
         step("wait_for_confirmation")
         # The service tap often submits the request directly — the app
@@ -538,7 +538,7 @@ class Device:
                 sent = True
                 break
             time.sleep(1)
-        steps.append(Step("checkin_state", self.screenshot()))
+        steps.append(Step("checkin_state"))
 
         if not sent:
             step("tap_checkin")
@@ -577,10 +577,10 @@ class Device:
                 outcome = "confirmed"
                 break
             time.sleep(5)
-        steps.append(Step(f"outcome_{outcome}", self.screenshot()))
+        steps.append(Step(f"outcome_{outcome}"))
 
         step("result")
-        steps.append(Step("result", self.screenshot()))
+        steps.append(Step("result"))
         step("close_app")
         self.cleanup()
         return steps
