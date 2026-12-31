@@ -33,6 +33,12 @@ class DeviceError(RuntimeError):
     pass
 
 
+class VisitTabUnavailable(DeviceError):
+    def __init__(self, screenshot: bytes | None):
+        super().__init__("All Sports не показал вкладку «Новый визит».")
+        self.screenshot = screenshot
+
+
 class CheckinCancelled(DeviceError):
     """Raised inside the check-in flow when a newer request supersedes it."""
 
@@ -741,7 +747,12 @@ class Device:
             self.open_allsports()
             xml = self._wait_discovery(ready, 12)
         if xml is None:
-            raise DeviceError("All Sports не показал вкладку «Новый визит».")
+            screenshot = None
+            try:
+                screenshot = self.screenshot()
+            except (DeviceError, OSError, subprocess.TimeoutExpired):
+                log.warning("Could not capture All Sports screen before cleanup", exc_info=True)
+            raise VisitTabUnavailable(screenshot)
         if visited(xml):
             raise AlreadyVisited()
         point = self._discovery_target(xml, location)

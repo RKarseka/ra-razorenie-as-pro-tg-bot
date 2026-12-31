@@ -26,7 +26,7 @@ from aiogram.types import (
 
 from .android_vm import AndroidVM
 from .config import config
-from .device import Device, DeviceError, CheckinCancelled
+from .device import Device, DeviceError, CheckinCancelled, VisitTabUnavailable
 from .storage import PlaceStore
 
 log = logging.getLogger(__name__)
@@ -741,6 +741,11 @@ async def discover_venues(m: types.Message, uid: int, name: str,
     except Exception as error:
         log.exception("Venue discovery failed at %s", stage)
         await progress.edit_text(f"Не удалось {stage}: {error}", reply_markup=retry)
+        if isinstance(error, VisitTabUnavailable) and error.screenshot:
+            await m.answer_photo(
+                BufferedInputFile(error.screenshot, filename="allsports-error.png"),
+                caption="Экран Android в момент сбоя.",
+            )
     finally:
         if opened:
             try:
@@ -1387,7 +1392,13 @@ async def callback_edit_services(c: types.CallbackQuery):
             store.jitter_on())
     except Exception as e:
         log.exception("services_of_venue failed")
-        return await prog.edit_text(f"Не удалось собрать услуги: {e}")
+        await prog.edit_text(f"Не удалось собрать услуги: {e}")
+        if isinstance(e, VisitTabUnavailable) and e.screenshot:
+            await c.message.answer_photo(
+                BufferedInputFile(e.screenshot, filename="allsports-error.png"),
+                caption="Экран Android в момент сбоя.",
+            )
+        return
     if not services:
         return await prog.edit_text("Услуги не распарсились.")
     store.refresh_service_types(place.name, services)
